@@ -21,6 +21,14 @@ commands live in the companion repo
 * **[USAGE.md](USAGE.md)** — complete step-by-step guide, including the
   three password-capture paths (PMKID, handshake, captive portal).
 
+## Related repos
+
+* **[wifi-tools-phone-patches](https://github.com/iflyabd/wifi-tools-phone-patches)**
+  — wifite, wifiphisher, fluxion, fern, kismet, wash, reaver, bully,
+  hcxdumptool, bettercap, mdk4 patched for the same two radios.
+* **[android-usb-radio-toolkit](https://github.com/iflyabd/android-usb-radio-toolkit)**
+  — drivers, firmware, `usbwlan`, tray icons, boot layer.
+
 ## The one hardware rule
 
 The `rtl88x2bu` driver **drops unicast management TX**. Broadcast is fine.
