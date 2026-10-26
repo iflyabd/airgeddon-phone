@@ -1,0 +1,1639 @@
+#!/bin/bash
+# usbwlan - MT7601U (148f:7601, wifi1) + DWA-185/RTL88x2bu (0bda:b812, wifi2) manager for Parrot chroot (OnePlus 11R)
+# Makes the dongle(s) behave like normal PC adapter(s):
+#   managed mode + NetworkManager + panel wifi icon (nm-applet) + airgeddon/tools.
+# Usage: usbwlan on [--wifi [SSID]|--wifi2 [SSID]|--cell] [--force] [--no-scan] [--no-net]
+#        | off [wifi1|wifi2|all] | monitor [wifi1|wifi2] [ch] | managed [wifi1|wifi2]
+#        | dual [ch1] [ch2] | inject [wifi1|wifi2] | verify-tx [wifi1|wifi2] [ch] [secs]
+#        | speed | reload-wifi2 | cell | tray | status | help
+#        | load-wifi1|load-wifi2 | unload-wifi1|unload-wifi2 | heal-wifi1|heal-wifi2
+#        | watch [--interval N] [--once] | watch --stop
+#   on      : auto = all plugged adapters (or pick with --wifi/--wifi2, combine both).
+#             Staged flags for hard_reset bisect: --no-scan (no TX scans),
+#             --no-net (no connect; UP+managed+icons only). Safest first full
+#             bring-up: 'on --wifi2 --force --no-scan --no-net'.
+#             Panel gets one tray icon per active adapter (2 plugged -> 2 icons).
+#             then asks: USB WiFi internet vs keep cellwan, and applies choice.
+#             Builtin->USB swap needs --force or interactive YES (reboot-guard).
+#             'load-wifi2' = driver-only probe without NM/wpa/interface flap (safest first test).
+#   on      : driver (reboot-safe), managed, NM+icon active. Run AFTER replugging OTG.
+#             then asks: USB WiFi internet vs keep cellwan, and applies choice.
+#             'on --wifi [SSID]'  = non-interactive USB WiFi internet via wifi1 (MT7601U),
+#             'on --wifi2 [SSID]' = non-interactive USB WiFi internet via wifi2 (DWA-185 / 0bda:b812),
+#             'on --cell' = non-interactive keep cellwan (UP but disconnected).
+#   off     : disconnect + down (driver stays loaded, replug-safe).
+#   monitor : monitor mode for airgeddon (NM unmanaged on this iface).
+#   managed : back to managed for normal use.
+#   status  : device / driver / iface / NM state.
+# Notes:
+# - USB (kosN) and builtin (vendor) stacks share cfg80211: mutually exclusive.
+#   Swap of builtin stack is DESTRUCTIVE (builtin down until reboot) and has
+#   been linked to sudden hard_reset reboots. Guarded: requires --force
+#   (e.g. 'usbwlan on --wifi --force') or interactive YES confirm.
+#   Driver-only probing: 'usbwlan load-wifi2' loads cfg80211+88x2bu without
+#   touching NM/wpa/udev or builtin interfaces.
+# - Module files live in /root/wlan/kosN (chroot-local, always present).
+#   Firmware path points at /sdcard/... (host-readable by ueventd).
+set -uo pipefail
+# reboot-guard: 1 = allow rmmod of builtin qca stack. Set by --force flag.
+USBWLAN_FORCE=0
+for _a in "$@"; do case "$_a" in --force|-f) USBWLAN_FORCE=1;; esac; done
+KLOCAL=/root/wlan/kosN
+KSD=/sdcard/ksu11r/kosN
+KANDRO=~/Desktop/androfiles/ksu11r/kosN
+KHOST=/proc/1/root/data/media/0/ksu11r/kosN
+
+resolve_k() {
+  # resolve_k [driver] -> first module dir that actually contains <driver>.ko
+  # (lets wifi2 load even if the mt7601u module file is missing, and vice versa)
+  local _drv="${1:-mt7601u}" _d
+  for _d in "$KLOCAL" "$KANDRO" "$KSD" "$KHOST"; do
+    [ -f "$_d/$_drv.ko" ] && { echo "$_d"; return 0; }
+  done
+  return 1
+}
+
+fw_path() {
+  # ueventd (host) must read it -> host-visible path only
+  [ -d "$KSD/firmware" ] && { echo "$KSD/firmware"; return 0; }
+  [ -d "$KHOST/firmware" ] && { echo "/sdcard/ksu11r/kosN/firmware"; return 0; }
+  [ -d "$KANDRO/firmware" ] && { echo "$KANDRO/firmware"; return 0; }
+  echo "$KLOCAL/firmware"; return 0
+}
+
+usb_iface() {
+  for i in /sys/class/net/*; do
+    [ -e "$i/device/driver" ] || continue
+    [ "$(basename "$(readlink "$i/device/driver" 2>/dev/null)")" = "mt7601u" ] && { basename "$i"; return 0; }
+  done
+  return 1
+}
+
+# wifi2 = D-Link DWA-185 (RTL8812BU, USB 0bda:b812, driver 88x2bu / rtl88x2bu)
+usb_iface2() {
+  local _d
+  for i in /sys/class/net/*; do
+    [ -e "$i/device/driver" ] || continue
+    _d="$(basename "$(readlink "$i/device/driver" 2>/dev/null)")"
+    case "$_d" in
+      88x2bu|rtl88x2bu|rtl8812bu) { basename "$i"; return 0; } ;;
+    esac
+  done
+  return 1
+}
+
+wifi2_present() {
+  case "$(lsusb 2>/dev/null || true)" in
+    *0bda:b812*) return 0;;
+  esac
+  return 1
+}
+
+# Host-takeover guard for wifi1: Android's WiFi framework owns the name 'wlan0'.
+# mt7601u (mac80211) creates wlan0 by default; rename it while DOWN.
+rename_wifi1() {
+  local _ni _nm
+  for _ni in /sys/class/net/*; do
+    [ -e "$_ni/device/driver" ] || continue
+    [ "$(basename "$(readlink "$_ni/device/driver" 2>/dev/null)")" = "mt7601u" ] || continue
+    _nm="$(basename "$_ni")"
+    [ "$_nm" = "usbwlan1" ] && continue
+    # never steal a canonical name that already exists
+    [ -e "/sys/class/net/usbwlan1" ] && continue
+    ip link set "$_nm" down 2>/dev/null || true
+    ip link set "$_nm" name usbwlan1 2>/dev/null \
+      && echo "[*] wifi1 renamed $_nm -> usbwlan1 (host-takeover guard)" \
+      || echo "[!] wifi1 rename $_nm -> usbwlan1 failed, keeping $_nm"
+  done
+}
+
+# Same guard for wifi2: udev predictable naming can turn usbwlan0 into wlx<MAC>.
+rename_wifi2() {
+  local _ni _nm _d
+  for _ni in /sys/class/net/*; do
+    [ -e "$_ni/device/driver" ] || continue
+    _d="$(basename "$(readlink "$_ni/device/driver" 2>/dev/null)")"
+    case "$_d" in 88x2bu|rtl88x2bu|rtl8812bu) ;; *) continue;; esac
+    _nm="$(basename "$_ni")"
+    [ "$_nm" = "usbwlan0" ] && continue
+    [ -e "/sys/class/net/usbwlan0" ] && continue
+    ip link set "$_nm" down 2>/dev/null || true
+    ip link set "$_nm" name usbwlan0 2>/dev/null \
+      && echo "[*] wifi2 renamed $_nm -> usbwlan0 (udev guard)" \
+      || echo "[!] wifi2 rename $_nm -> usbwlan0 failed, keeping $_nm"
+  done
+}
+
+unmanage_stable() {
+  # NM re-manages a device when it processes a udev 'add' event (ensure_ipc
+  # fires one), which flipped the iface back to managed seconds after
+  # 'nmcli dev set managed no' and made airgeddon report "not in monitor mode".
+  # Unmanage, verify, retry: NM is the only writer that can undo this.
+  local _if="$1" _i
+  [ -n "$_if" ] || return 0
+  pgrep -x NetworkManager >/dev/null 2>&1 || return 0
+  for _i in 1 2 3 4 5 6 7 8; do
+    nmcli dev set "$_if" managed no 2>/dev/null || true
+    sleep 1
+    [ "$(nmcli -g GENERAL.NM-MANAGED dev show "$_if" 2>/dev/null)" = "no" ] && return 0
+  done
+  echo "[!] $_if: NM keeps re-managing it (airgeddon may see it as managed)." >&2
+  return 1
+}
+
+# Set one interface to monitor mode (optionally a channel). Band-aware fallback.
+set_monitor_iface() {
+  local _if="$1" _ch="${2:-}" _freq _info
+  case "$_ch" in *[!0-9]*) echo "[!] $_if: channel '$_ch' is not a number." >&2; return 1;; esac
+  unmanage_stable "$_if" || true
+  ip link set "$_if" down 2>/dev/null || true
+  iw dev "$_if" set monitor none 2>/dev/null || true
+  ip link set "$_if" up 2>/dev/null || true
+  sleep 1
+  # Verify the driver really switched: tools (airgeddon/wifite/bettercap) all
+  # assume 'type monitor' and silently misbehave if it stayed managed.
+  # Capture first: 'iw | grep -q' + pipefail can return 141 (SIGPIPE) on match.
+  _info=$(iw dev "$_if" info 2>/dev/null || true)
+  case "$_info" in
+    *"type monitor"*) ;;
+    *) echo "[!] $_if did not enter monitor mode (driver refused)." >&2; return 1 ;;
+  esac
+  if [ -n "$_ch" ]; then
+    if [ "$_ch" -eq 14 ] 2>/dev/null; then _freq=2484
+    elif [ "$_ch" -le 13 ] 2>/dev/null; then _freq=$((2407 + _ch * 5))
+    else _freq=$((5000 + _ch * 5)); fi
+    iw dev "$_if" set channel "$_ch" 2>/dev/null || iw dev "$_if" set freq "$_freq" 2>/dev/null || true
+    sleep 1
+    _info=$(iw dev "$_if" info 2>/dev/null | grep -E 'channel' | head -n1)
+    case "$_info" in
+      *"channel $_ch "*|*"channel $_ch("*) ;;
+      *) echo "[!] $_if: channel $_ch not applied (got: ${_info:-none}). 5 GHz needs the wifi2 module loaded with rtw_country_code=US." >&2 ;;
+    esac
+  fi
+  echo "[+] $_if monitor${_ch:+ ch$_ch}: $(iw dev "$_if" info 2>/dev/null | grep -E 'channel' | head -n1)"
+  return 0
+}
+
+swap_guard() {
+  # reboot-guard: refuse silent rmmod of builtin wifi stack.
+  # Returns 0 if swap allowed, 1 if must abort.
+  grep -qE "^qca6490 |^qca_cld3" /proc/modules 2>/dev/null || return 0
+  power_gate || return 1
+  if [ "${USBWLAN_FORCE:-0}" = "1" ]; then
+    echo "[*] --force given: swapping builtin Wi-Fi stack (builtin down until reboot)."
+    return 0
+  fi
+  if [ -t 0 ]; then
+    echo "[!] Builtin Wi-Fi stack active. Swapping it has caused sudden hard_reset reboots."
+    printf "Type YES to swap builtin -> USB stack (builtin down until reboot), or anything else to abort: " >&2
+    read -r _ans 2>/dev/null || _ans=""
+    [ "$_ans" = "YES" ] || { echo "[*] Aborted: builtin stack left running. Re-run with --force to override." >&2; return 1; }
+    return 0
+  fi
+  echo "[!] Builtin Wi-Fi stack active. Refusing auto-swap in non-interactive mode (reboot-guard)." >&2
+  echo "    Re-run with --force, e.g. 'usbwlan on --wifi --force', or run interactively and type YES." >&2
+  return 1
+}
+
+# Forensics + idle-crash guards (2026-10-16): load-wifi2 succeeded 02:47:03 UTC
+# (wlan0 DOWN idle, 65% Charging stable) then hard_reset, new boot 02:48:35
+# (btime 1792118915, ~92s later). Power was GOOD, so this one was NOT UVLO:
+# prime suspects are (a) rtl88x2bu idle USB autosuspend/LPM vs xhci+hub, and
+# (b) Android phoenix/framework escalation over the missing builtin stack.
+# Guards below: autosuspend off on bind, optional 88x2bu module opts,
+# auto-forensic snapshots on every stack load (persistent, reboot-proof).
+# Optional out-of-tree tunables, space-separated. DEFAULT disables the three
+# idle-suspend paths across the 5 hard_resets (verified param names via
+# modinfo; all int, 0=off):
+#   rtw_enusbss=0   : no USB selective suspend inside the driver
+#   rtw_power_mgnt=0: no firmware power-saving (LPS entry while idle)
+#   rtw_ips_mode=0  : no inactive power save (idle-timer suspend; still on in
+#                     deaths #2-5 where power_mgnt=0 alone did not hold)
+# Override per-run if needed, e.g. USBWLAN_88X2BU_OPTS="" usbwlan load-wifi2
+#   rtw_country_code=US: select the Realtek private US channel plan; this is
+#                     what enables 5 GHz (ch36-48/149-165) in AP/monitor. The
+#                     signed regdb is NOT needed (Android ueventd ignores
+#                     firmware_class.path; private regd overrides wiphy flags).
+: "${USBWLAN_88X2BU_OPTS:=rtw_power_mgnt=0 rtw_enusbss=0 rtw_ips_mode=0 rtw_country_code=US}"
+forensic_snapshot() {
+  # cheap + persistent: survives hard_reset (unlike /tmp or stopped loggers).
+  local _tag="${1:-manual}" _t=""
+  mkdir -p /root/usbwlan-forensics 2>/dev/null || true
+  _t=$(date -u +%Y%m%d-%H%M%S 2>/dev/null || echo notime)
+  {
+    echo "wall=$_t $(date -u 2>/dev/null || true) tag=$_tag"
+    echo "boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+    echo "uptime=$(cat /proc/uptime 2>/dev/null || true)"
+    echo "batt=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || true) $(cat /sys/class/power_supply/battery/status 2>/dev/null || true) usb=$(cat /sys/class/power_supply/usb/online 2>/dev/null || true) volt=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null || true)"
+    echo "--- lsusb ---"; lsusb 2>/dev/null || true
+    echo "--- modules ---"; grep -E "^(88x2bu|mt7601u|qca6490|cfg80211|mac80211) " /proc/modules 2>/dev/null || true
+    echo "--- dmesg tail ---"; dmesg 2>/dev/null | tail -n 25 || true
+  } > "/root/usbwlan-forensics/auto-$_t-$_tag.log" 2>&1 || true
+}
+
+usb_autosuspend_off() {
+  # idle-crash guard: Realtek USB + xhci + hub LPM/suspend resume is a known
+  # hard-reset path. Pin power/control=on so the radio never runtime-suspends.
+  # Sysfs writes only; safe even with no device present.
+  local _d
+  for _d in /sys/bus/usb/devices/*; do
+    [ -f "$_d/idVendor" ] || continue
+    if [ "$(cat "$_d/idVendor" 2>/dev/null)" = "0bda" ] && [ "$(cat "$_d/idProduct" 2>/dev/null)" = "b812" ]; then
+      echo on > "$_d/power/control" 2>/dev/null || true
+      echo "[*] autosuspend off for 0bda:b812 at $(basename "$_d")"
+    fi
+  done
+}
+
+power_gate() {
+  # hard_reset + empty pstore + 0 oops/panic = power-loss (UVLO), not a driver
+  # crash. Pattern: ~14% + Discharging + charger-detect flapping + OTG load.
+  # Refuse the destructive builtin swap in that window; charging or >=25% passes.
+  local _cap="" _st="" _on=""
+  _cap=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null || true)
+  _st=$(cat /sys/class/power_supply/battery/status 2>/dev/null || true)
+  _on=$(cat /sys/class/power_supply/usb/online 2>/dev/null || true)
+  case "$_cap" in
+    ""|*[!0-9]*) echo "[*] power_gate: battery unreadable, allowing (no evidence of low power)."; return 0 ;;
+  esac
+  if [ "$_cap" -lt 25 ] && [ "$_st" != "Charging" ]; then
+    echo "[!] power_gate: battery ${_cap}% (${_st}, usb online ${_on}). Refusing builtin swap: low-battery + OTG load caused hard_reset reboots (UVLO)." >&2
+    echo "    Charge until Charging/stable or >=25%, then re-run." >&2
+    return 1
+  fi
+  return 0
+}
+
+do_swap() {
+  # minimal, least-destructive swap: only mon0 + rmmod, never touch all iw interfaces.
+  # Touching every 'iw dev' interface (wlan0/p2p0) can wedge cnss firmware -> watchdog -> hard_reset.
+  echo "$(fw_path)" > /sys/module/firmware_class/parameters/path 2>/dev/null || true
+  sync 2>/dev/null || true
+  ip link set mon0 down 2>/dev/null || true
+  iw dev mon0 del 2>/dev/null || true
+  sleep 1
+  rmmod qca6490 2>/dev/null || true
+  rmmod mac80211 2>/dev/null || true
+  rmmod cfg80211 2>/dev/null || true
+  sleep 1
+}
+
+usb_speed_of() {
+  # usb_speed_of <iface> -> USB link speed in Mb/s ("480", "12", ...) or "?"
+  # A DWA-185 that re-enumerated after a power dip comes back at 12 (full-speed):
+  # RX still works, monitor-mode TX silently dies. Cheap way to spot it.
+  local _if="${1:-}" _d
+  [ -n "$_if" ] || { echo "?"; return 1; }
+  _d="$(readlink -f "/sys/class/net/$_if/device" 2>/dev/null)" || { echo "?"; return 1; }
+  cat "$(dirname "$_d")/speed" 2>/dev/null || echo "?"
+}
+
+usb_speed_note() {
+  # usb_speed_note <speed> -> human verdict
+  case "${1:-}" in
+    480)   echo "high-speed (ok)" ;;
+    5000|10000) echo "SuperSpeed (ok)" ;;
+    12)    echo "FULL-SPEED 12 Mb/s - power brownout: RX ok, monitor TX dies. Replug the dongle (or powered hub), then 'usbwlan reload-wifi2'." ;;
+    "?"|"") echo "unknown" ;;
+    *)     echo "${1} Mb/s" ;;
+  esac
+}
+
+iface_mode_snapshot() {
+  # iface_mode_snapshot <iface> -> "type channel" (best effort, for reload restore)
+  local _if="${1:-}" _t _c
+  [ -n "$_if" ] || { echo "managed "; return 0; }
+  _t=$(iw dev "$_if" info 2>/dev/null | awk '/^[[:space:]]*type/{print $2; exit}')
+  _c=$(iw dev "$_if" info 2>/dev/null | awk '/channel/{print $2; exit}')
+  echo "${_t:-managed} ${_c:-}"
+}
+
+verify_tx_onair() {
+  # verify_tx_onair <test_iface> <capture_iface> [channel] [seconds]
+  # On-air proof that an adapter really injects.
+  #   aireplay-ng --test is useless here: it only counts probe RESPONSES and
+  #   these weak APs never answer (reads 0/30 while frames are on air). It also
+  #   sometimes transmits nothing at all.
+  #   Instead: mdk4 beacon flood pinned to one channel. mdk4 invents a random
+  #   MAC per beacon, so any beacon with the locally-administered bit set can
+  #   only have come from our injector. Deterministic, no target AP needed.
+  local _if="${1:-}" _cap="${2:-}" _ch="${3:-1}" _secs="${4:-10}"
+  local _pcap _tp _tot _rand _sent _sp
+  [ -n "$_if" ] && [ -n "$_cap" ] || { echo "[!] verify_tx_onair: need test + capture iface." >&2; return 1; }
+  command -v tcpdump >/dev/null 2>&1 || { echo "[!] tcpdump not installed." >&2; return 1; }
+  command -v mdk4 >/dev/null 2>&1 || { echo "[!] mdk4 not installed (apt install mdk4)." >&2; return 1; }
+  _sp=$(usb_speed_of "$_if")
+  set_monitor_iface "$_if" "$_ch" >/dev/null 2>&1 || true
+  set_monitor_iface "$_cap" "$_ch" >/dev/null 2>&1 || true
+  _pcap=/tmp/usbwlan-verify-tx.pcap; rm -f "$_pcap"
+  timeout $((_secs + 8)) tcpdump -i "$_cap" -nn -e -w "$_pcap" >/dev/null 2>&1 &
+  _tp=$!; sleep 2
+  echo "[*] injecting beacon flood on $_if (ch$_ch) while capturing on $_cap for ${_secs}s..."
+  timeout "$_secs" mdk4 "$_if" b -c "$_ch" >/tmp/usbwlan-verify-tx.log 2>&1 || true
+  wait "$_tp" 2>/dev/null || true
+  _sent=$(sed -n 's/.*Packets sent:[[:space:]]*\([0-9]*\).*/\1/p' /tmp/usbwlan-verify-tx.log | tail -1)
+  _tot=$(tcpdump -r "$_pcap" -nn 2>/dev/null | wc -l)
+  # beacons whose SA has the locally-administered bit set = mdk4's random MACs
+  _rand=$(tcpdump -r "$_pcap" -nn -e 2>/dev/null | awk '/Beacon/{for(i=1;i<=NF;i++) if($i ~ /^SA:/){m=substr($i,4); if(substr(m,2,1) ~ /[26ae]/) {n++; break}}} END{print n+0}')
+  echo "[*] mdk4 sent ${_sent:-?} frames; captured ${_tot} on $_cap, ${_rand} injected beacons"
+  if [ "${_rand:-0}" -gt 0 ]; then
+    echo "[+] TX OK: $_if is injecting on air (ch$_ch, USB ${_sp} Mb/s)."
+    echo "[i] ignore 'aireplay --test' 0/30: it counts probe responses, not TX."
+    return 0
+  fi
+  echo "[!] TX DEAD: $_if transmitted nothing while in monitor mode."
+  echo "    USB link: ${_sp} Mb/s - $(usb_speed_note "$_sp")"
+  echo "    Try: 'usbwlan reload-wifi2' (driver reset) or replug the dongle."
+  return 1
+}
+
+stack_order_ok() {
+  # Proven order (2026-10-24): cfg80211 -> mac80211 -> mt7601u -> 88x2bu.
+  # /proc/modules lists NEWEST first, so 88x2bu must appear BEFORE mac80211.
+  # Loading 88x2bu first and letting mac80211 stack underneath it preceded two
+  # panics; the 4.5 h stable snapshot always had 88x2bu last.
+  #   0 = proven order, 1 = wrong (88x2bu older than mac80211), 2 = not loaded
+  local _n _i=0 _p88=-1 _pmac=-1
+  for _n in $(awk '/^(88x2bu|mac80211) /{print $1}' /proc/modules 2>/dev/null); do
+    case "$_n" in
+      88x2bu) _p88=$_i ;;
+      mac80211) _pmac=$_i ;;
+    esac
+    _i=$((_i + 1))
+  done
+  [ "$_p88" -ge 0 ] || return 2
+  [ "$_pmac" -ge 0 ] || return 0
+  [ "$_p88" -lt "$_pmac" ] && return 0
+  return 1
+}
+
+ensure_stack() {
+  grep -q "^mt7601u " /proc/modules 2>/dev/null && { rename_wifi1; return 0; }
+  # reboot-guard preflight: never swap the builtin stack blind. If the dongle
+  # is not on the bus there is nothing to load, and the swap would only take
+  # the builtin radio down until reboot.
+  case "$(lsusb 2>/dev/null || true)" in
+    *148f:7601*) ;;
+    *) echo "[!] USB 148f:7601 not seen. Plug OTG first - refusing to swap stack blind (reboot-guard)." >&2; return 1 ;;
+  esac
+  K=$(resolve_k mt7601u) || { echo "[!] No kosN mt7601u.ko found." >&2; return 1; }
+  if grep -qE "^qca6490 |^qca_cld3" /proc/modules 2>/dev/null; then
+    swap_guard || return 1
+    do_swap
+    # CFI-panic guard (2026-10-16 forensics): vendor cfg80211 must really be gone
+    # after the swap. Loading an out-of-tree driver (88x2bu/mt7601u) against a
+    # leftover vendor cfg80211 tripped __cfi_check_fail -> kernel panic -> hard reset.
+    if grep -q "^cfg80211 " /proc/modules 2>/dev/null; then
+      echo "[!] vendor cfg80211 survived the swap (busy). Refusing to load out-of-tree drivers against it (2026-10-16 CFI panic). Reboot, then retry." >&2
+      return 1
+    fi
+  fi
+  echo "$(fw_path)" > /sys/module/firmware_class/parameters/path 2>/dev/null || true
+  # insmod from chroot-local copy (avoids FUSE/exec issues on /sdcard paths)
+  LK="$K"
+  if [ "$K" != "$KLOCAL" ]; then
+    mkdir -p "$KLOCAL" "$KLOCAL/firmware" 2>/dev/null || true
+    for m in cfg80211 mac80211 mt7601u; do
+      [ -f "$KLOCAL/$m.ko" ] || cp "$K/$m.ko" "$KLOCAL/$m.ko" 2>/dev/null || true
+    done
+    LK="$KLOCAL"
+  fi
+  grep -q "^cfg80211 " /proc/modules 2>/dev/null || insmod "$LK/cfg80211.ko" 2>&1 || return 1
+  grep -q "^mac80211 " /proc/modules 2>/dev/null || insmod "$LK/mac80211.ko" 2>&1 || return 1
+  grep -q "^mt7601u " /proc/modules 2>/dev/null || insmod "$LK/mt7601u.ko" 2>&1 || return 1
+  sleep 2
+  rename_wifi1
+  return 0
+}
+
+ensure_stack2() {
+  # wifi2 (DWA-185 / 0bda:b812) needs kosN cfg80211 + 88x2bu.ko.
+  # cfg80211 is shared with wifi1/builtin stacks: mutually exclusive, same guarded swap.
+  # reboot-guard preflight: USB must be visible BEFORE touching any module.
+  case "$(lsusb 2>/dev/null || true)" in
+    *0bda:b812*) ;;
+    *) echo "[!] USB 0bda:b812 not seen. Plug OTG first - refusing to swap stack blind (reboot-guard)." >&2; return 1 ;;
+  esac
+  if grep -q "^88x2bu " /proc/modules 2>/dev/null; then
+    if ! stack_order_ok; then
+      echo "[!] Stack order: mac80211 was loaded AFTER 88x2bu (not the proven order)." >&2
+      echo "    Fix: 'usbwlan unload-wifi2 && usbwlan load-wifi2'." >&2
+    fi
+    rename_wifi2; return 0
+  fi
+  K=$(resolve_k 88x2bu) || { echo "[!] No kosN 88x2bu.ko found." >&2; return 1; }
+  # Order guard (2026-10-24): mac80211 is NOT a dependency of the Realtek
+  # driver, so it has to be loaded explicitly BEFORE 88x2bu. When the MT7601U
+  # is plugged, load the whole wifi1 stack first, which reproduces the exact
+  # order that ran stable for hours (cfg80211 -> mac80211 -> mt7601u -> 88x2bu)
+  # regardless of whether the user typed load-wifi2 or load-wifi1 first.
+  if ! grep -q "^mt7601u " /proc/modules 2>/dev/null; then
+    case "$(lsusb 2>/dev/null || true)" in
+      *148f:7601*) ensure_stack || true ;;
+    esac
+  fi
+  if grep -qE "^qca6490 |^qca_cld3" /proc/modules 2>/dev/null; then
+    swap_guard || return 1
+    do_swap
+    # CFI-panic guard (2026-10-16 forensics): vendor cfg80211 must really be gone
+    # after the swap. Loading an out-of-tree driver (88x2bu/mt7601u) against a
+    # leftover vendor cfg80211 tripped __cfi_check_fail -> kernel panic -> hard reset.
+    if grep -q "^cfg80211 " /proc/modules 2>/dev/null; then
+      echo "[!] vendor cfg80211 survived the swap (busy). Refusing to load out-of-tree drivers against it (2026-10-16 CFI panic). Reboot, then retry." >&2
+      return 1
+    fi
+  fi
+  LK="$K"
+  if [ "$K" != "$KLOCAL" ]; then
+    mkdir -p "$KLOCAL" 2>/dev/null || true
+    [ -f "$KLOCAL/88x2bu.ko" ] || cp "$K/88x2bu.ko" "$KLOCAL/88x2bu.ko" 2>/dev/null || true
+    [ -f "$KLOCAL/cfg80211.ko" ] || cp "$K/cfg80211.ko" "$KLOCAL/cfg80211.ko" 2>/dev/null || true
+    LK="$KLOCAL"
+  fi
+  # kosN cfg80211 must be loaded before out-of-tree 88x2bu (vendor cfg80211 is incompatible)
+  if ! grep -q "^cfg80211 " /proc/modules 2>/dev/null; then
+    echo "$(fw_path)" > /sys/module/firmware_class/parameters/path 2>/dev/null || true
+    grep -q "^cfg80211 " /proc/modules 2>/dev/null || insmod "$LK/cfg80211.ko" 2>&1 || return 1
+    sleep 1
+  fi
+  [ -f "$LK/88x2bu.ko" ] || { echo "[!] 88x2bu.ko not found in $LK." >&2; return 1; }
+  # mac80211 first even when the MT7601U is not plugged: the proven order has
+  # 88x2bu last, and mac80211 must never be stacked under a live DWA driver.
+  if ! grep -q "^mac80211 " /proc/modules 2>/dev/null; then
+    [ -f "$LK/mac80211.ko" ] || cp "$K/mac80211.ko" "$LK/mac80211.ko" 2>/dev/null || true
+    if [ -f "$LK/mac80211.ko" ]; then
+      echo "[*] preloading mac80211 before 88x2bu (proven order)"
+      insmod "$LK/mac80211.ko" 2>&1 || true
+      sleep 1
+    fi
+  fi
+  echo "$(fw_path)" > /sys/module/firmware_class/parameters/path 2>/dev/null || true
+  forensic_snapshot pre-88x2bu-insmod
+  # USBWLAN_88X2BU_OPTS is intentionally word-split (module parameters).
+  # shellcheck disable=SC2086
+  grep -q "^88x2bu " /proc/modules 2>/dev/null || insmod "$LK/88x2bu.ko" ${USBWLAN_88X2BU_OPTS:-} 2>&1 || { forensic_snapshot fail-88x2bu-insmod; return 1; }
+  sleep 2
+  usb_autosuspend_off
+  # host-takeover guard: keep wifi2 off Android's 'wlan0'. Canonical name is
+  # usbwlan0; rename_wifi2 also undoes udev's wlx<MAC> predictable naming.
+  rename_wifi2
+  forensic_snapshot post-88x2bu-insmod
+  return 0
+}
+
+ensure_ipc() {
+  # socket file alone means nothing after reboot/crash (stale) - verify a live daemon
+  if [ ! -S /run/dbus/system_bus_socket ] || ! pgrep -f "dbus-daemon --system" >/dev/null 2>&1; then
+    mkdir -p /run/dbus; rm -f /run/dbus/pid /run/dbus/system_bus_socket
+    dbus-daemon --system --fork 2>/dev/null || true; sleep 1
+  fi
+  if ! pgrep -x systemd-udevd >/dev/null 2>&1; then
+    /lib/systemd/systemd-udevd --daemon 2>/dev/null || true; sleep 1
+  fi
+  SYSTEMD_IGNORE_CHROOT=1 udevadm trigger --action=add --subsystem-match=net 2>/dev/null || true
+}
+
+restart_wpa() {
+  # reboot-guard: shared PID ns means a blind 'pkill wpa_supplicant' can kill the
+  # HOST supplicant (Android wifi) -> framework wedge -> watchdog. Only kill
+  # chroot-owned instances (ours use /etc/wpa_supplicant/wpa_supplicant-nm.conf
+  # or run under our /run path). Never touch PIDs whose cmdline lacks our conf
+  # and never touch PID 1's tree.
+  # wpa wedges when the iface flaps managed<->monitor underneath it (NM scans
+  # come back empty while `iw scan` still hears APs). Fresh instance fixes it.
+  local _p _cmd
+  for _p in $(pgrep -x wpa_supplicant 2>/dev/null || true); do
+    _cmd=$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null || true)
+    case "$_cmd" in
+      # only our own NM supplicant or our -u (D-Bus) instance
+      *wpa_supplicant-nm.conf*|*" -u "*) kill "$_p" 2>/dev/null || true ;;
+      *) echo "[*] restart_wpa: skipping foreign wpa_supplicant pid $_p ($_cmd)" ;;
+    esac
+  done
+  sleep 1
+  mkdir -p /etc/wpa_supplicant /run/wpa_supplicant
+  [ -f /etc/wpa_supplicant/wpa_supplicant-nm.conf ] || printf 'ctrl_interface=/run/wpa_supplicant\nctrl_interface_group=netdev\nupdate_config=1\n' > /etc/wpa_supplicant/wpa_supplicant-nm.conf
+  wpa_supplicant -B -u -c /etc/wpa_supplicant/wpa_supplicant-nm.conf 2>/dev/null || true
+  sleep 3
+}
+
+ensure_airmon_guard() {
+  # airgeddon unsets our env guard, so block `check kill` at PATH level:
+  # shared PID ns = it would kill NM, host daemons and own hostapd/wpa.
+  if [ ! -x /usr/local/bin/airmon-ng ] || ! grep -q "airmon-ng-guard" /usr/local/bin/airmon-ng 2>/dev/null; then
+    cat > /usr/local/bin/airmon-ng <<'SHIM'
+#!/bin/bash
+if [ "${1:-}" = "check" ] && [ "${2:-}" = "kill" ]; then
+  echo "[airmon-ng-guard] 'check kill' blocked in chroot (shared PID ns)." >&2
+  exit 0
+fi
+exec /usr/sbin/airmon-ng "$@"
+SHIM
+    chmod +x /usr/local/bin/airmon-ng 2>/dev/null || true
+  fi
+}
+
+ensure_nm() {
+  ensure_ipc
+  # NM may be dead (airgeddon check-kill era) or wedged: require a RESPONSIVE daemon
+  if ! pgrep -x NetworkManager >/dev/null 2>&1 || ! nmcli -t -f STATE general status >/dev/null 2>&1; then
+    pkill -x NetworkManager 2>/dev/null || true; sleep 1
+    mkdir -p /var/lib/NetworkManager
+    NetworkManager --no-daemon >/tmp/nm.log 2>&1 &
+    sleep 5
+  fi
+  if ! pgrep -x wpa_supplicant >/dev/null 2>&1; then
+    mkdir -p /etc/wpa_supplicant /run/wpa_supplicant
+    [ -f /etc/wpa_supplicant/wpa_supplicant-nm.conf ] || printf 'ctrl_interface=/run/wpa_supplicant\nctrl_interface_group=netdev\nupdate_config=1\n' > /etc/wpa_supplicant/wpa_supplicant-nm.conf
+    wpa_supplicant -B -u -c /etc/wpa_supplicant/wpa_supplicant-nm.conf 2>/dev/null || true
+    sleep 2
+  fi
+  local _disp=""
+  for _s in /tmp/.X11-unix/X*; do
+    [ -S "$_s" ] || continue
+    _disp=":${_s##/tmp/.X11-unix/X}"
+    DISPLAY="$_disp" xdpyinfo >/dev/null 2>&1 && break || _disp=""
+  done
+  # Panel icons are handled per-adapter by ensure_tray_icons (one icon per
+  # active USB iface: 2 plugged -> 2 icons, 1 plugged -> 1 icon).
+  # Legacy single nm-applet kept opt-in only (it merges all ifaces into one
+  # icon, which contradicts the per-adapter requirement).
+  if [ "${USBWLAN_LEGACY_APPLET:-0}" = "1" ]; then
+  # health = process alive AND log free of D-Bus connection failures
+  # (a zombie keeps running after starting into a dead bus; bus-name
+  #  ownership is unreliable - working applets often own nothing)
+  if pgrep -x nm-applet >/dev/null 2>&1 && grep -q "Could not connect" /tmp/nmapplet.log 2>/dev/null; then
+    echo "[*] nm-applet zombie (bus errors in log) - restarting."
+    pkill -x nm-applet 2>/dev/null || true; sleep 1; rm -f /tmp/nmapplet.log
+  fi
+  if [ -n "${_disp:-}" ] && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    if ! pgrep -x nm-applet >/dev/null 2>&1 && [ -x /bin/nm-applet ]; then
+      DISPLAY="$_disp" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" nm-applet >/tmp/nmapplet.log 2>&1 &
+      sleep 3
+    fi
+    if pgrep -x nm-applet >/dev/null 2>&1 && ! grep -q "Could not connect" /tmp/nmapplet.log 2>/dev/null; then
+      echo "[+] Panel Wi-Fi icon (nm-applet legacy) on DISPLAY=$_disp."
+    else
+      echo "[!] Panel icon unhealthy - open Termux:X11, re-run 'usbwlan on'."
+    fi
+  else
+    echo "[*] No live X server - panel icon skipped. Open Termux:X11, then re-run 'usbwlan on'."
+  fi
+  else
+    # default: no monolithic applet; per-adapter trays own the panel icons
+    if pgrep -x nm-applet >/dev/null 2>&1; then
+      echo "[*] Stopping legacy single-icon nm-applet (per-adapter trays take over)."
+      pkill -x nm-applet 2>/dev/null || true
+    fi
+    [ -n "${_disp:-}" ] && echo "[*] Panel icons via per-adapter trays on DISPLAY=$_disp." || echo "[*] No live X server - tray icons skipped. Open Termux:X11, then re-run 'usbwlan on'."
+  fi
+  USBWLAN_DISP="${_disp:-}"
+}
+
+# Kill tray icons whose iface is no longer a live wifi1/wifi2 interface
+# (unplugged, or renamed by udev - e.g. stale wlx<MAC> icons).
+pid_alive() {
+  # True only for a live, non-zombie process (kill -0 succeeds for zombies too,
+  # which would make 'watch --stop' wait the full timeout after a clean exit).
+  local _p="$1" _s
+  [ -n "$_p" ] && [ -d "/proc/$_p" ] || return 1
+  _s=$(awk '{print $3}' "/proc/$_p/stat" 2>/dev/null)
+  [ "$_s" = "Z" ] && return 1
+  return 0
+}
+
+WATCH_PIDS=""
+watch_pids() {
+  # Genuine 'usbwlan watch' daemons only: exact argv (bash <script> watch).
+  # Fills WATCH_PIDS instead of printing: command substitution would fork
+  # subshells that inherit this very cmdline and look like extra daemons.
+  WATCH_PIDS=""
+  local _p _cmd _a0 _a1 _a2
+  while IFS= read -r _p; do
+    [ -n "$_p" ] || continue
+    [ "$_p" = "$$" ] && continue
+    [ "$_p" = "${PPID:-0}" ] && continue
+    _cmd=$(tr '\0' '\n' 2>/dev/null < "/proc/$_p/cmdline") || continue
+    _a0=$(printf '%s\n' "$_cmd" | sed -n '1p')
+    _a1=$(printf '%s\n' "$_cmd" | sed -n '2p')
+    _a2=$(printf '%s\n' "$_cmd" | sed -n '3p')
+    # argv[0] must be a shell: this excludes 'setsid <script> watch' wrappers
+    # and any other launcher that merely carries the words in its argv.
+    case "${_a0##*/}" in bash|sh|dash) ;; *) continue;; esac
+    [ "$_a1" = "/usr/local/bin/usbwlan" ] && [ "$_a2" = "watch" ] || continue
+    WATCH_PIDS="${WATCH_PIDS}${WATCH_PIDS:+ }$_p"
+  done < <(pgrep -f "[u]sbwlan watch" 2>/dev/null || true)
+}
+
+tray_pid_iface() {
+  # Print the interface a *genuine* usbwlan-tray process serves, else fail.
+  # Strict argv check (python3 <script> <iface> <label>): a loose
+  # 'pgrep -f usbwlan-tray' also matches editors, shells and grep, and
+  # kill_stale_trays would then kill those unrelated processes.
+  local _p="$1" _cmd _a0 _a1 _a2
+  _cmd=$(tr '\0' '\n' 2>/dev/null < "/proc/$_p/cmdline") || return 1
+  _a0=$(printf '%s\n' "$_cmd" | sed -n '1p')
+  _a1=$(printf '%s\n' "$_cmd" | sed -n '2p')
+  _a2=$(printf '%s\n' "$_cmd" | sed -n '3p')
+  case "$_a0" in python3*|*/python3*) ;; *) return 1;; esac
+  [ "$_a1" = "/usr/local/bin/usbwlan-tray" ] || return 1
+  [ -n "$_a2" ] || return 1
+  printf '%s\n' "$_a2"
+}
+
+tray_running_for() {
+  # True when a usbwlan-tray process already owns this exact interface.
+  local _want="$1" _p
+  [ -n "$_want" ] || return 1
+  for _p in $(pgrep -f "[u]sbwlan-tray " 2>/dev/null || true); do
+    [ "$_p" = "$$" ] && continue
+    [ "$_p" = "${PPID:-0}" ] && continue
+    [ "$(tray_pid_iface "$_p" 2>/dev/null)" = "$_want" ] && return 0
+  done
+  return 1
+}
+
+kill_duplicate_trays() {
+  # Kill every tray after the first one per interface, even when the set of
+  # adapters did not change (a tray that ignored SIGTERM used to linger and
+  # show a third panel icon). Escalates to SIGKILL after a short grace.
+  local _p _tiface _seen="" _dups=""
+  for _p in $(pgrep -f "[u]sbwlan-tray " 2>/dev/null | sort -n || true); do
+    [ "$_p" = "$$" ] && continue
+    [ "$_p" = "${PPID:-0}" ] && continue
+    _tiface=$(tray_pid_iface "$_p" 2>/dev/null) || continue
+    case " $_seen " in
+      *" $_tiface "*) _dups="$_dups $_p" ;;
+      *) _seen="$_seen $_tiface" ;;
+    esac
+  done
+  [ -n "$_dups" ] || return 0
+  for _p in $_dups; do kill "$_p" 2>/dev/null || true; done
+  sleep 2
+  for _p in $_dups; do
+    kill -0 "$_p" 2>/dev/null && kill -9 "$_p" 2>/dev/null || true
+  done
+  return 0
+}
+
+kill_stale_trays() {
+  local _if1 _if2 _p _tiface _seen=""
+  _if1=$(usb_iface 2>/dev/null || true)
+  _if2=$(usb_iface2 2>/dev/null || true)
+  for _p in $(pgrep -f "[u]sbwlan-tray " 2>/dev/null | sort -n || true); do
+    [ "$_p" = "$$" ] && continue
+    [ "$_p" = "${PPID:-0}" ] && continue
+    _tiface=$(tray_pid_iface "$_p" 2>/dev/null) || continue
+    # Keep one icon per iface: the first (lowest pid) wins, duplicates die.
+    case " $_seen " in *" $_tiface "*) kill "$_p" 2>/dev/null || true; continue;; esac
+    if { [ -n "$_if1" ] && [ "$_tiface" = "$_if1" ]; } || { [ -n "$_if2" ] && [ "$_tiface" = "$_if2" ]; }; then
+      _seen="$_seen $_tiface"
+      continue
+    fi
+    kill "$_p" 2>/dev/null || true
+  done
+}
+
+ensure_tray_icons() {
+  # One panel icon per active USB wifi iface:
+  #   wifi1 iface up -> 1 tray (wifi1), wifi2 iface up -> 1 tray (wifi2),
+  #   both up -> 2 trays, none up -> 0 trays (stale trays killed).
+  # Safe: process management only, no driver/stack changes.
+  # Serialised with flock: 'watch' and an interactive 'usbwlan tray'/'managed'
+  # can otherwise both pass the "not running" check and leave duplicate icons.
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>/tmp/usbwlan-tray.lock 2>/dev/null || true
+    # Run flock as a background child and 'wait' for it: a foreground flock
+    # would defer a TERM trap for up to 15 s (watch --stop would look hung).
+    flock -w 15 9 2>/dev/null & _fl=$!
+    wait "$_fl" 2>/dev/null || true
+  fi
+  local _disp="${USBWLAN_DISP:-}"
+  if [ -z "$_disp" ]; then
+    for _s in /tmp/.X11-unix/X*; do
+      [ -S "$_s" ] || continue
+      _disp=":${_s##/tmp/.X11-unix/X}"
+      DISPLAY="$_disp" xdpyinfo >/dev/null 2>&1 && break || _disp=""
+    done
+  fi
+  # A session bus is required for Gtk.StatusIcon. usbwlan may be called from a
+  # shell without the Termux:X11 env, so fall back to the known chroot bus.
+  if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    for _b in /tmp/dbus-chroot-bus /run/user/*/bus; do
+      [ -S "$_b" ] || continue
+      DBUS_SESSION_BUS_ADDRESS="unix:path=$_b"
+      export DBUS_SESSION_BUS_ADDRESS
+      break
+    done
+  fi
+  if [ -z "${_disp:-}" ] || [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    echo "[*] No live X session - tray icons skipped."
+    exec 9>&- 2>/dev/null || true
+    return 0
+  fi
+  local _if1="" _if2=""
+  _if1=$(usb_iface 2>/dev/null || true)
+  _if2=$(usb_iface2 2>/dev/null || true)
+  kill_stale_trays
+  # (re)launch missing trays
+  if [ -n "$_if1" ] && ! tray_running_for "$_if1"; then
+    DISPLAY="$_disp" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" nohup /usr/local/bin/usbwlan-tray "$_if1" wifi1 >/tmp/usbwlan-tray-wifi1.log 2>&1 8>&- 9>&- &
+    sleep 1
+  fi
+  if [ -n "$_if2" ] && ! tray_running_for "$_if2"; then
+    DISPLAY="$_disp" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" nohup /usr/local/bin/usbwlan-tray "$_if2" wifi2 >/tmp/usbwlan-tray-wifi2.log 2>&1 8>&- 9>&- &
+    sleep 1
+  fi
+  local _n=0
+  [ -n "$_if1" ] && _n=$((_n+1))
+  [ -n "$_if2" ] && _n=$((_n+1))
+  echo "[+] Panel wifi icons: $_n (wifi1:${_if1:-none} wifi2:${_if2:-none}) on DISPLAY=$_disp."
+  exec 9>&- 2>/dev/null || true
+}
+
+# wait helper removed: inline loops only (pipes + pipefail + grep -q lie via SIGPIPE).
+
+# --- internet-source prompt (usb wifi vs cellwan) ---
+usb_connect_best() {
+  local IF="$1" WANT="${2:-}" _c _ssid _visible
+  # Saved profiles may be pinned to an old iface name (wlan0 before the usbwlan
+  # rename): rebind before 'con up' or nmcli fails with
+  # "device ... not compatible: interface names didn't match".
+  # An empty interface-name is fine ('con up ... ifname' works), so only touch
+  # profiles that are actually pinned to a different device.
+  _bind_con() {
+    local _cur
+    _cur=$(nmcli -g connection.interface-name con show id "$1" 2>/dev/null | head -n1)
+    if [ -z "$_cur" ] || [ "$_cur" = "$IF" ]; then return 0; fi
+    nmcli con modify id "$1" connection.interface-name "$IF" >/dev/null 2>&1 || true
+  }
+  if [ -n "$WANT" ]; then
+    echo "[*] Connecting $IF to '$WANT' for Parrot internet..."
+    _bind_con "$WANT"
+    if nmcli connection up id "$WANT" ifname "$IF" 2>&1; then return 0; fi
+    echo "[!] Saved connection '$WANT' failed. Falling back to auto." >&2
+  fi
+  # Try saved wifi profiles whose SSID is currently visible on this adapter.
+  # (Avoids connecting to an arbitrary saved profile from another location.)
+  _visible=$(nmcli -m multiline -f SSID dev wifi list ifname "$IF" 2>/dev/null | sed -n 's/^SSID:[[:space:]]*//p')
+  while IFS= read -r _c; do
+    [ -n "$_c" ] || continue
+    _ssid=$(nmcli -g 802-11-wireless.ssid con show "$_c" 2>/dev/null | head -n1)
+    [ -n "$_ssid" ] || continue
+    grep -Fxq "$_ssid" <<< "$_visible" || continue
+    echo "[*] Trying saved connection '$_c' ($_ssid)..."
+    _bind_con "$_c"
+    if nmcli connection up id "$_c" ifname "$IF" 2>&1; then return 0; fi
+  done < <(nmcli -t -f NAME,TYPE connection show 2>/dev/null | awk -F: '$2=="wifi"{print $1}')
+  echo "[*] Trying NetworkManager auto-connect on $IF..."
+  nmcli device connect "$IF" 2>&1 && return 0
+  return 1
+}
+
+# Android (host) policy routing forces chroot traffic to cellular tables
+# (rules 10000+ -> table 1021, final rule 32000 unreachable), so NM's wifi
+# routes in table main are ignored. These helpers punch wifi through:
+#   rule 9000: LAN (to <wifi-subnet>) always via main -> fixes 192.168.1.1
+#   rule 9001: everything via main (where wifi default metric 100 beats
+#             cell 500) -> actual "internet via USB wifi".
+wifi_lan_bypass() {
+  local SUBNET="${1:-192.168.1.0/24}"
+  ip rule del to "$SUBNET" table main priority 9000 2>/dev/null || true
+  ip rule add to "$SUBNET" table main priority 9000 2>&1 || true
+}
+wifi_internet_on() {
+  local IF="$1"
+  local GW SUBNET
+  # Gateway from live DHCP (routers option), fallback .1 of current /24
+  GW=$(nmcli -f DHCP4.OPTION device show "$IF" 2>/dev/null | grep -oE "routers = [0-9.]+" | awk '{print $3}' | head -n1)
+  SUBNET=$(ip -4 -o addr show dev "$IF" 2>/dev/null | grep -oE "[0-9.]+/[0-9]+" | head -n1)
+  [ -n "${SUBNET:-}" ] || SUBNET="192.168.1.0/24"
+  [ -n "${GW:-}" ] || GW="${SUBNET%.*}.1"
+  wifi_lan_bypass "$SUBNET"
+  ip route replace default via "$GW" dev "$IF" metric 100 2>&1 || true
+  ip rule del lookup main priority 9001 2>/dev/null || true
+  ip rule add lookup main priority 9001 2>&1 || true
+  echo "[+] Policy routing: LAN $SUBNET + default via $GW dev $IF (metric 100) pinned over cell."
+  ip route get "$GW" 2>&1 | head -n1
+  ip route get 8.8.8.8 2>&1 | head -n1
+}
+wifi_internet_off() {
+  # back to cellwan: drop the catch-all main-table rule, keep LAN bypass
+  # (harmless: RFC1918 never routes via carrier anyway)
+  ip rule del lookup main priority 9001 2>/dev/null || true
+  echo "[*] Policy routing: wifi-internet rule removed, traffic follows Android/cell tables."
+}
+
+ask_internet_source() {
+  local IF="$1" MODE="${2:-ask}"
+  local _pick=""
+  case "$MODE" in
+    wifi|--wifi|--usb|yes) _pick="wifi" ;;
+    cell|--cell|--no|--keep-cell|no) _pick="cell" ;;
+    *)
+      # Interactive ask; non-TTY defaults to cell (safe: no internet change without consent)
+      if [ -t 0 ]; then
+        echo ""
+        echo "Give Parrot OS internet from USB WiFi ($IF) or keep cellwan (mobile data)?"
+        echo "  1) Yes - USB WiFi for internet (connect the adapter)"
+        echo "  2) No  - keep cellwan, leave USB WiFi UP but disconnected"
+        printf "Choice [1/2, default=2]: " >&2
+        read -r _ans 2>/dev/null || _ans=""
+        case "$_ans" in
+          1|y|Y|yes|YES|wifi|WIFI) _pick="wifi" ;;
+          *) _pick="cell" ;;
+        esac
+        # If wifi picked, offer the saved wifi profiles (dynamic; no hardcoded SSIDs)
+        if [ "$_pick" = "wifi" ]; then
+          echo ""
+          echo "Which USB WiFi network?"
+          _i=0; _names=()
+          while IFS= read -r _c; do
+            [ -n "$_c" ] || continue
+            _i=$((_i+1)); _names+=("$_c")
+            echo "  $_i) $_c (saved)"
+            [ "$_i" -ge 9 ] && break
+          done < <(nmcli -t -f NAME,TYPE connection show 2>/dev/null | awk -F: '$2=="wifi"{print $1}')
+          _auto=$((_i+1))
+          echo "  $_auto) Auto / best visible saved"
+          printf "Network [1-%d, default=%d]: " "$_auto" "$_auto" >&2
+          read -r _net 2>/dev/null || _net=""
+          WANT_SSID=""
+          if [ -n "$_net" ] && [ "$_net" -ge 1 ] 2>/dev/null && [ "$_net" -le "$_i" ] 2>/dev/null; then
+            WANT_SSID="${_names[$((_net-1))]}"
+          fi
+        fi
+      else
+        echo "[*] Non-interactive shell: keeping cellwan (use 'usbwlan on --wifi' to force USB WiFi internet)."
+        _pick="cell"
+      fi
+      ;;
+  esac
+  if [ "$_pick" = "wifi" ]; then
+    if usb_connect_best "$IF" "${WANT_SSID:-}"; then
+      sleep 3
+      wifi_internet_on "$IF"
+      echo "[+] Internet via USB WiFi ($IF). Current state:"
+      nmcli device status 2>/dev/null | grep -E "DEVICE|$IF" || true
+      ip route show default 2>/dev/null | head -n 4
+      echo "--- verify ---"
+      ping -c1 -W4 "$(nmcli -f DHCP4.OPTION device show "$IF" 2>/dev/null | grep -oE 'routers = [0-9.]+' | awk '{print $3}' | head -n1)" >/dev/null 2>&1 \
+        && echo "[+] gateway ping OK (192.168.1.1 reachable, browsers will load it)" \
+        || echo "[!] gateway ping FAILED - weak signal or AP isolation; move closer / re-run 'usbwlan on --wifi'"
+      echo "[*] cellwan route (if any) kept as fallback in main table. If DNS breaks after WiFi change, re-run 'cellwan on'."
+    else
+      echo "[!] USB WiFi connect failed - keeping cellwan. Pick from panel icon or run 'usbwlan on --wifi' again." >&2
+      nmcli device disconnect "$IF" 2>/dev/null || true
+      wifi_internet_off
+    fi
+  else
+    echo "[*] Keeping cellwan internet - USB WiFi stays UP but disconnected."
+    nmcli device disconnect "$IF" 2>/dev/null || true
+    ip link set "$IF" up 2>/dev/null || true
+    wifi_internet_off
+    if [ -x /usr/local/bin/cellwan ]; then
+      /usr/local/bin/cellwan on 2>&1 | tail -n 8 || true
+    fi
+  fi
+}
+
+case "${1:-status}" in
+  load-wifi1|load1)
+    # reboot-safe probe: driver only, no NM/wpa/udev storm, no interface flap.
+    ensure_stack || exit 1
+    usb_iface && echo "[+] wifi1 driver loaded: $(usb_iface)" || echo "[*] wifi1 driver loaded, no iface yet (plug OTG)."
+    ;;
+  load-wifi2|load2|load)
+    # reboot-safe probe: driver only, no NM/wpa/udev storm, no interface flap.
+    ensure_stack2 || exit 1
+    usb_iface2 && echo "[+] wifi2 driver loaded: $(usb_iface2)" || echo "[*] wifi2 driver loaded, no iface yet (unplug/replug OTG, wait 3s)."
+    ;;
+  unload-wifi2|unload2)
+    grep -q "^88x2bu " /proc/modules 2>/dev/null || { echo "[*] 88x2bu not loaded - nothing to unload."; exit 0; }
+    IF2=$(usb_iface2 || true)
+    [ -n "${IF2:-}" ] && { nmcli dev disconnect "$IF2" 2>/dev/null || true; ip link set "$IF2" down 2>/dev/null || true; }
+    if rmmod 88x2bu 2>/dev/null || rmmod rtl88x2bu 2>/dev/null; then
+      echo "[+] wifi2 driver unloaded (cfg80211 kept for wifi1/builtin)."
+    else
+      echo "[!] 88x2bu busy - not unloaded (monitor/AP still active? stop it first)." >&2
+      exit 1
+    fi
+    ;;
+  unload-wifi1|unload1)
+    grep -q "^mt7601u " /proc/modules 2>/dev/null || { echo "[*] mt7601u not loaded - nothing to unload."; exit 0; }
+    IF1=$(usb_iface || true)
+    [ -n "${IF1:-}" ] && { nmcli dev disconnect "$IF1" 2>/dev/null || true; ip link set "$IF1" down 2>/dev/null || true; }
+    if rmmod mt7601u 2>/dev/null; then
+      rmmod mac80211 2>/dev/null || true
+      echo "[+] wifi1 driver unloaded (cfg80211 kept for wifi2)."
+    else
+      echo "[!] mt7601u busy - not unloaded (monitor/AP still active? stop it first)." >&2
+      exit 1
+    fi
+    ;;
+  heal-wifi1|heal1)
+    grep -q "^mt7601u " /proc/modules 2>/dev/null || { echo "[!] mt7601u not loaded. Use 'load-wifi1 --force' first." >&2; exit 1; }
+    rename_wifi1
+    _hi=$(usb_iface 2>/dev/null || true)
+    [ -n "$_hi" ] && echo "[+] heal done: $_hi (mt7601u)" || echo "[!] no mt7601u iface (unplugged?)"
+    forensic_snapshot heal-wifi1
+    ;;
+  heal-wifi2|heal2|heal)
+    # Re-enumeration repair (no rmmod/insmod, no NM, zero TX): the powered hub
+    # occasionally resets (see dmesg 'USB disconnect ... new high-speed USB')
+    # and the rebound 88x2bu iface comes back as plain 'wlan0' with default
+    # autosuspend - re-applying the host-takeover rename + suspend pin.
+    # Safe to run any time the driver is loaded.
+    grep -q "^88x2bu " /proc/modules 2>/dev/null || { echo "[!] 88x2bu not loaded. Use 'load-wifi2 --force' first." >&2; exit 1; }
+    usb_autosuspend_off
+    # canonical rename handles plain wlan0 AND udev's wlx<MAC> fallback
+    rename_wifi2
+    _hi=$(usb_iface2 2>/dev/null || true)
+    if [ -n "$_hi" ]; then
+      _hd=$(basename "$(readlink "/sys/class/net/$_hi/device/driver" 2>/dev/null)" || echo ?)
+      _hpin=$(cat "/sys/class/net/$_hi/device/../power/control" 2>/dev/null || echo ?)
+      echo "[+] heal done: $_hi on $_hd pin=$_hpin"
+    else
+      echo "[!] no 88x2bu iface (unplugged?)"
+    fi
+    forensic_snapshot heal-wifi2
+    ;;
+  watch|daemon)
+    # usage: watch [--interval SEC] [--once] | watch --stop
+    #   Hotplug keeper for the panel. When a dongle is replugged the kernel
+    #   hands it back as wlan0/wlx<MAC>; this renames it to usbwlan0/1 and
+    #   (re)launches its tray icon, so a replug needs no manual step.
+    #   It never touches drivers, NM or monitor state - cosmetics only.
+    _iv=5; _once=0
+    shift || true
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --interval) _iv="${2:-5}"; shift; [ $# -gt 0 ] && shift ;;
+        --once)     _once=1; shift ;;
+        --stop)     _once=2; shift ;;
+        *)          shift ;;
+      esac
+    done
+    _pidf=/tmp/usbwlan-watch.pid
+    if [ "$_once" = "2" ]; then
+      _pids=""
+      _old=""
+      [ -s "$_pidf" ] && _old=$(cat "$_pidf" 2>/dev/null)
+      if [ -n "$_old" ] && pid_alive "$_old"; then
+        _pids="$_old"
+      fi
+      # Also catch a daemon whose pidfile was lost/overwritten: exact argv match
+      # (bash <script> watch), never a loose 'pkill -f' that could hit a shell.
+      watch_pids
+      for _p in $WATCH_PIDS; do
+        case " $_pids " in *" $_p "*) ;; *) _pids="$_pids $_p" ;; esac
+      done
+      if [ -z "${_pids// /}" ]; then
+        rm -f "$_pidf"
+        echo "[*] usbwlan watch was not running."
+        exit 0
+      fi
+      for _p in $_pids; do kill "$_p" 2>/dev/null || true; done
+      # A daemon inside 'sleep 5' runs its TERM trap only after that sleep ends.
+      for _w in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+        _alive=0
+        for _p in $_pids; do pid_alive "$_p" && _alive=1; done
+        [ "$_alive" = "0" ] && break
+        sleep 0.5
+      done
+      # Safety net: a wedged daemon must never survive 'watch --stop'.
+      for _p in $_pids; do
+        pid_alive "$_p" && kill -KILL "$_p" 2>/dev/null
+      done
+      rm -f "$_pidf"
+      echo "[+] usbwlan watch stopped."
+      exit 0
+    fi
+    if [ "$_once" != "1" ]; then
+      # Single instance: a genuine daemon process is the authority (a leaked
+      # lock fd in an old tray must never block a restart). flock is taken
+      # best-effort so two starts in the same instant stay serialised.
+      watch_pids
+      _other=${WATCH_PIDS%% *}
+      if [ -n "$_other" ]; then
+        echo "[*] usbwlan watch already running (pid $_other)."
+        exit 0
+      fi
+      if command -v flock >/dev/null 2>&1; then
+        exec 8>/tmp/usbwlan-watch.lock 2>/dev/null || true
+        flock -n 8 2>/dev/null || true
+      fi
+      echo $$ > "$_pidf"
+      # only remove the pidfile if it is still ours (a restart may have
+      # overwritten it before our exit trap runs)
+      # shellcheck disable=SC2064
+      trap '[ "$(cat "$_pidf" 2>/dev/null)" = "$$" ] && rm -f "$_pidf"' EXIT
+      # A TERM/INT trap that only cleans up would keep the loop running:
+      # it must exit (the EXIT trap then does the cleanup).
+      trap 'exit 0' INT TERM
+    fi
+    case "$_iv" in ''|*[!0-9]*) _iv=5 ;; esac
+    [ "$_iv" -ge 2 ] 2>/dev/null || _iv=2
+    _wlog=/tmp/usbwlan-watch.log
+    _sig=""
+    echo "[+] usbwlan watch: interval ${_iv}s, log $_wlog"
+    while :; do
+      _i1=$(usb_iface 2>/dev/null || true)
+      _i2=$(usb_iface2 2>/dev/null || true)
+      # Canonical names: only rename when the target name is actually free.
+      if [ -n "$_i1" ] && [ "$_i1" != "usbwlan1" ] && [ ! -e /sys/class/net/usbwlan1 ]; then
+        rename_wifi1 >/dev/null 2>&1 || true
+        _i1=$(usb_iface 2>/dev/null || true)
+        echo "$(date +%T) wifi1 reattached as ${_i1:-?}" >>"$_wlog"
+      fi
+      if [ -n "$_i2" ] && [ "$_i2" != "usbwlan0" ] && [ ! -e /sys/class/net/usbwlan0 ]; then
+        rename_wifi2 >/dev/null 2>&1 || true
+        _i2=$(usb_iface2 2>/dev/null || true)
+        echo "$(date +%T) wifi2 reattached as ${_i2:-?}" >>"$_wlog"
+      fi
+      # Cheap duplicate sweep every tick: two icons for one iface is always
+      # wrong, and it must not need an adapter change to be cleaned up.
+      kill_duplicate_trays >/dev/null 2>&1 || true
+      # Icon bookkeeping only when the set of adapters changed (or an icon died).
+      _now="$_i1|$_i2"
+      if [ "$_now" != "$_sig" ] \
+         || { [ -n "$_i1" ] && ! tray_running_for "$_i1"; } \
+         || { [ -n "$_i2" ] && ! tray_running_for "$_i2"; }; then
+        if [ -n "$_i1$_i2" ]; then
+          ensure_tray_icons >/dev/null 2>&1 || true
+          echo "$(date +%T) icons synced (wifi1:${_i1:-none} wifi2:${_i2:-none})" >>"$_wlog"
+        fi
+        _sig="$_now"
+      fi
+      [ "$_once" = "1" ] && { echo "[+] watch --once done (wifi1:${_i1:-none} wifi2:${_i2:-none})."; exit 0; }
+      # 'sleep & wait' (not a plain sleep) so a TERM trap fires immediately
+      # instead of after the full interval.
+      sleep "$_iv" & wait $! 2>/dev/null || true
+    done
+    ;;
+  on)
+    # Multi-adapter: 'on' (auto: all plugged), 'on --wifi' (wifi1 only),
+    # 'on --wifi2' (wifi2 only), 'on --wifi --wifi2' (both), each with optional
+    # SSID + --force (builtin swap guard). Panel gets one tray icon per
+    # active adapter (2 plugged -> 2 icons, 1 plugged -> 1 icon).
+    shift  # drop the 'on' token; parse every remaining argument
+    WANT1=0; WANT2=0; ON_MODE="ask"; WANT_SSID=""; NO_SCAN=0; NO_NET=0
+    for _a in "$@"; do
+      case "$_a" in
+        --force|-f|"") ;;
+        --no-scan) NO_SCAN=1 ;;
+        --no-net) NO_NET=1 ;;
+        --wifi|--wifi1|--usb|wifi|wifi1|yes|1) WANT1=1; ON_MODE="wifi" ;;
+        --wifi2|wifi2|2) WANT2=1; ON_MODE="wifi" ;;
+        --cell|--keep-cell|--no|cell|no) ON_MODE="cell" ;;
+        ask) ON_MODE="ask" ;;
+        *) if [ -z "$WANT_SSID" ]; then WANT_SSID="$_a"; else echo "[*] Unknown 'on' option '$_a' ignored."; fi ;;
+      esac
+    done
+    LSUSB_OUT=$(lsusb 2>/dev/null || true)
+    _has1=0; _has2=0
+    case "$LSUSB_OUT" in *148f:7601*) _has1=1;; *) echo "[*] wifi1 USB 148f:7601 not seen.";; esac
+    case "$LSUSB_OUT" in *0bda:b812*) _has2=1;; *) echo "[*] wifi2 USB 0bda:b812 (DWA-185) not seen.";; esac
+    if [ "$WANT1" = "0" ] && [ "$WANT2" = "0" ] && [ "$ON_MODE" != "cell" ]; then
+      # auto: whatever is plugged
+      [ "$_has1" = "1" ] && WANT1=1
+      [ "$_has2" = "1" ] && WANT2=1
+    fi
+    if [ "$ON_MODE" = "cell" ] && [ "$WANT1" = "0" ] && [ "$WANT2" = "0" ]; then
+      [ "$_has1" = "1" ] && WANT1=1
+      [ "$_has2" = "1" ] && WANT2=1
+    fi
+    # requested-but-missing adapters must fail loudly, not fall through to an
+    # empty IF and a bogus nmcli call in the internet-source step.
+    if [ "$WANT1" = "1" ] && [ "$_has1" = "0" ]; then
+      echo "[!] wifi1 (MT7601U 148f:7601) requested but not plugged." >&2; exit 1
+    fi
+    if [ "$WANT2" = "1" ] && [ "$_has2" = "0" ]; then
+      echo "[!] wifi2 (DWA-185 0bda:b812) requested but not plugged." >&2; exit 1
+    fi
+    # 'on --cell' with no adapters is valid: just switch internet to cellwan.
+    [ "$WANT1$WANT2" = "00" ] && [ "$ON_MODE" != "cell" ] && { echo "[!] Nothing to bring up. Plug OTG adapter(s), then re-run." >&2; exit 1; }
+    # load stacks first (guarded swap happens here, once per stack)
+    [ "$WANT1" = "1" ] && [ "$_has1" = "1" ] && { ensure_stack || exit 1; }
+    [ "$WANT2" = "1" ] && [ "$_has2" = "1" ] && { ensure_stack2 || exit 1; }
+    IF1=""; IF2=""
+    [ "$WANT1" = "1" ] && [ "$_has1" = "1" ] && { IF1=$(usb_iface) || { echo "[!] wifi1 driver loaded but no interface. Unplug/replug OTG, wait 3s, re-run." >&2; exit 1; }; }
+    [ "$WANT2" = "1" ] && [ "$_has2" = "1" ] && { IF2=$(usb_iface2) || { echo "[!] wifi2 driver loaded but no interface. Unplug/replug OTG, wait 3s, re-run 'usbwlan on --wifi2'." >&2; exit 1; }; }
+    SYSTEMD_IGNORE_CHROOT=1 udevadm trigger --action=add --subsystem-match=net 2>/dev/null || true
+    for _t in wifi1 wifi2; do
+      IF=""
+      [ "$_t" = "wifi1" ] && IF="$IF1"
+      [ "$_t" = "wifi2" ] && IF="$IF2"
+      [ -z "$IF" ] && continue
+      ip link set "$IF" down 2>/dev/null || true
+      # Both drivers accept the nl80211 type change (verified on 88x2bu:
+      # iw dev set type managed/monitor both return 0). Always reset to
+      # managed so a previous 'usbwlan monitor' cannot leave the iface unusable.
+      iw dev "$IF" set type managed 2>/dev/null || true
+      ip link set "$IF" up 2>/dev/null || true
+    done
+    # udev may rename (wlan0->wlxMAC) mid-flight: re-detect by driver, never by name
+    sleep 2
+    [ -n "$IF1" ] && { IF1=$(usb_iface) || { echo "[!] wifi1 interface vanished after up (OTG power?)." >&2; exit 1; }; }
+    [ -n "$IF2" ] && { IF2=$(usb_iface2) || { echo "[!] wifi2 interface vanished after up (OTG power?)." >&2; exit 1; }; }
+    # idle-crash guard: pin USB autosuspend off before the iface idles under NM
+    [ -n "$IF2" ] && usb_autosuspend_off
+    forensic_snapshot pre-on-up
+    for IF in $IF1 $IF2; do
+      [ -z "$IF" ] && continue
+      _up=0
+      for _w in $(seq 2 2 20); do
+        # IFF_UP flag (",UP>"), NOT operstate: dormant wifi has no carrier/LOWER_UP
+        case "$(ip link show "$IF" 2>/dev/null)" in
+          *,UP\>*) _up=1; break;;
+        esac
+        sleep 2
+      done
+      [ "$_up" = "1" ] || echo "[!] $IF did not come UP (check OTG power)."
+    done
+    # Realtek settle: out-of-tree FW init continues after IFF_UP; let it settle
+    # BEFORE wpa/NM start touching it (reduces post-up hard_reset window).
+    [ -n "$IF2" ] && { sleep 5; usb_autosuspend_off; }
+    forensic_snapshot pre-nm
+    ensure_airmon_guard
+    ensure_ipc
+    restart_wpa
+    ensure_nm
+    for IF in $IF1 $IF2; do
+      [ -z "$IF" ] && continue
+      nmcli dev set "$IF" managed yes 2>/dev/null || true
+    done
+    # NM needs a moment after wpa starts; wait until managed (not unavailable)
+    for IF in $IF1 $IF2; do
+      [ -z "$IF" ] && continue
+      for _w in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        ST=$(nmcli -f GENERAL.STATE dev show "$IF" 2>/dev/null | grep -oE "disconnected|connected|unavailable" | head -n1)
+        [ "$ST" = "disconnected" ] || [ "$ST" = "connected" ] && break
+        sleep 2
+      done
+      echo "[+] usbwlan ON: $IF managed, NM: $(nmcli -f GENERAL.STATE dev show "$IF" 2>/dev/null | tr -s ' ' | head -n1)"
+      forensic_snapshot post-nm-"$IF"
+      if [ "$NO_SCAN" = "1" ]; then
+        echo "[*] --no-scan: skipping radio scan on $IF (zero-TX staged bring-up)."
+        continue
+      fi
+      _scan1=$(nmcli dev wifi list --rescan yes ifname "$IF" 2>/dev/null | head -n 8)
+      case "$_scan1" in
+        *Infra*)
+          echo "$_scan1";;
+        *)
+          if [ "$IF" = "$IF2" ] && [ -n "$IF2" ]; then
+            # wifi2/Realtek: single-shot only. A second rescan + wpa restart
+            # doubles the TX/FW storm that preceded the last hard_reset.
+            echo "[!] Scan empty on $IF (wifi2 single-shot, no auto-retry) - RF quiet, replug OTG, or rescan from tray."
+          else
+            echo "[*] Scan empty on $IF - one auto-retry (wpa settle)..."
+            restart_wpa
+            sleep 4
+            nmcli dev wifi list --rescan yes ifname "$IF" 2>/dev/null | head -n 8 || echo "[!] Still empty on $IF - RF quiet or replug OTG."
+          fi;;
+      esac
+      forensic_snapshot post-scan-"$IF"
+    done
+    # one panel icon per active adapter
+    ensure_tray_icons
+    echo "[*] Tray: left-click a wifi icon to scan/choose/connect; right-click for saved networks + rescan."
+    echo "[*] Pentest: 'usbwlan monitor' or airgeddon-phone."
+    # internet-source choice across one or two adapters
+    if [ "$NO_NET" = "1" ]; then
+      echo "[*] --no-net: adapters UP + managed + icons, no connect (zero-TX staged bring-up)."
+      for IF in $IF1 $IF2; do
+        [ -z "$IF" ] && continue
+        nmcli device disconnect "$IF" 2>/dev/null || true
+        ip link set "$IF" up 2>/dev/null || true
+      done
+      wifi_internet_off
+      echo "[*] Keeping cellwan internet - USB WiFi stays UP but disconnected."
+      forensic_snapshot post-on-no-net
+    elif [ "$ON_MODE" = "cell" ]; then
+      for IF in $IF1 $IF2; do
+        [ -z "$IF" ] && continue
+        nmcli device disconnect "$IF" 2>/dev/null || true
+        ip link set "$IF" up 2>/dev/null || true
+      done
+      wifi_internet_off
+      echo "[*] Keeping cellwan internet - USB WiFi stays UP but disconnected."
+      if [ -x /usr/local/bin/cellwan ]; then
+        /usr/local/bin/cellwan on 2>&1 | tail -n 8 || true
+      fi
+    elif [ -n "$IF1" ] && [ -n "$IF2" ]; then
+      # both adapters: pick internet source. Explicit --wifi/--wifi2 wins;
+      # otherwise TTY choice; non-interactive default is wifi1.
+      _pick_if=""; _pick_name=""
+      if [ "$WANT2" = "1" ] && [ "$WANT1" = "0" ]; then
+        _pick_if="$IF2"; _pick_name="wifi2 ($IF2)"
+      elif [ "$WANT1" = "1" ] && [ "$WANT2" = "0" ]; then
+        _pick_if="$IF1"; _pick_name="wifi1 ($IF1)"
+      elif [ -t 0 ] && [ -z "${WANT_SSID:-}" ]; then
+        echo ""
+        echo "Both USB adapters up. Parrot internet source?"
+        echo "  1) wifi1 ($IF1, MT7601U 2.4 GHz only)"
+        echo "  2) wifi2 ($IF2, DWA-185 2.4+5 GHz)"
+        echo "  3) cellwan (keep mobile data, both WiFi UP but disconnected)"
+        printf "Choice [1/2/3, default=1]: " >&2
+        read -r _ap 2>/dev/null || _ap=""
+        case "$_ap" in
+          2|wifi2) _pick_if="$IF2"; _pick_name="wifi2 ($IF2)" ;;
+          3|cell|cellwan) _pick_if="cell"; _pick_name="cellwan (mobile data)" ;;
+          *) _pick_if="$IF1"; _pick_name="wifi1 ($IF1)" ;;
+        esac
+      elif [ -n "${WANT_SSID:-}" ]; then
+        # SSID given with both adapters and no explicit adapter: wifi1
+        _pick_if="$IF1"; _pick_name="wifi1 ($IF1)"
+      else
+        # non-interactive, no SSID: default wifi1
+        _pick_if="$IF1"; _pick_name="wifi1 ($IF1)"
+      fi
+
+      if [ "$_pick_if" = "cell" ]; then
+        # cellwan: disconnect both USB WiFi, keep mobile data
+        echo "[*] Internet source: $_pick_name; both USB WiFi UP but disconnected."
+        for IF in $IF1 $IF2; do
+          [ -z "$IF" ] && continue
+          nmcli device disconnect "$IF" 2>/dev/null || true
+          ip link set "$IF" up 2>/dev/null || true
+        done
+        wifi_internet_off
+        echo "[*] Keeping cellwan internet - USB WiFi stays UP but disconnected."
+        if [ -x /usr/local/bin/cellwan ]; then
+          /usr/local/bin/cellwan on 2>&1 | tail -n 8 || true
+        fi
+      else
+        echo "[*] Internet adapter: $_pick_name; other stays UP but disconnected."
+        for IF in $IF1 $IF2; do
+          [ "$IF" = "$_pick_if" ] && continue
+          nmcli device disconnect "$IF" 2>/dev/null || true
+          ip link set "$IF" up 2>/dev/null || true
+        done
+        ask_internet_source "$_pick_if" "wifi"
+      fi
+    else
+      IF="${IF1:-$IF2}"
+      # Single adapter: honor --cell (keep mobile data) without prompting
+      if [ "$ON_MODE" = "cell" ]; then
+        echo "[*] Internet source: cellwan (mobile data) — $IF UP but disconnected."
+        nmcli device disconnect "$IF" 2>/dev/null || true
+        ip link set "$IF" up 2>/dev/null || true
+        wifi_internet_off
+        if [ -x /usr/local/bin/cellwan ]; then
+          /usr/local/bin/cellwan on 2>&1 | tail -n 8 || true
+        fi
+      elif [ "$ON_MODE" = "wifi" ] && [ -n "${WANT_SSID:-}" ]; then
+        ask_internet_source "$IF" "wifi"
+      elif [ "$ON_MODE" = "wifi" ]; then
+        ask_internet_source "$IF" "wifi"
+      else
+        ask_internet_source "$IF" "ask"
+      fi
+    fi
+    ;;
+  off)
+    # usage: off [wifi1|wifi2|all] (default: all plugged/active)
+    case "${2:-}" in
+      --wifi2|wifi2|2) _off="wifi2" ;;
+      --wifi|wifi1|1) _off="wifi1" ;;
+      ""|all|both) _off="all" ;;
+      *) _off="all" ;;
+    esac
+    _did=0
+    for _t in wifi1 wifi2; do
+      case "$_off" in
+        wifi1) [ "$_t" = "wifi2" ] && continue ;;
+        wifi2) [ "$_t" = "wifi1" ] && continue ;;
+      esac
+      IF=""
+      [ "$_t" = "wifi1" ] && IF=$(usb_iface 2>/dev/null || true)
+      [ "$_t" = "wifi2" ] && IF=$(usb_iface2 2>/dev/null || true)
+      [ -z "$IF" ] && continue
+      if pgrep -x NetworkManager >/dev/null 2>&1; then
+        nmcli dev disconnect "$IF" 2>/dev/null || true
+        nmcli dev set "$IF" managed no 2>/dev/null || true
+      fi
+      ip link set "$IF" down 2>/dev/null || true
+      # kill its panel icon so icon count tracks active adapters
+      for _p in $(pgrep -f "usbwlan-tray $IF" 2>/dev/null || true); do kill "$_p" 2>/dev/null || true; done
+      echo "[+] usbwlan OFF: $IF ($_t) down (driver stays loaded for replug)."
+      _did=1
+    done
+    kill_stale_trays
+    wifi_internet_off
+    [ "$_did" = "1" ] || echo "[*] No active USB wifi interface. Nothing to turn off."
+    ;;
+  monitor)
+    # usage: monitor [wifi1|wifi2|--wifi1|--wifi2] [channel]
+    #   no target -> auto: DWA-185 (wifi2) when plugged, else MT7601U.
+    #   'usbwlan monitor 36' also works (bare channel => auto target).
+    #   channel: optional; e.g. 'usbwlan monitor --wifi2 36' for 5 GHz.
+    _tgt="${2:-auto}"
+    CH="${3:-}"
+    case "$_tgt" in
+      auto|1|2|wifi1|wifi2|--wifi1|--wifi2) ;;
+      *[!0-9]*) ;;
+      *) CH="$_tgt"; _tgt="auto" ;;   # bare numeric arg => channel
+    esac
+    if [ "$_tgt" = "auto" ]; then
+      if wifi2_present; then _tgt="wifi2"; else _tgt="wifi1"; fi
+      echo "[*] monitor: auto target = $_tgt (DWA-185 preferred when plugged)."
+    fi
+    if [ -n "$CH" ]; then
+      case "$CH" in *[!0-9]*) echo "[!] channel must be a number (got '$CH')." >&2; exit 1;; esac
+    fi
+    case "$_tgt" in
+      --wifi2|wifi2|2)
+        ensure_stack2 || exit 1
+        IF=$(usb_iface2) || { echo "[!] No 88x2bu/wifi2 interface. Replug + 'usbwlan on --wifi2' first." >&2; exit 1; }
+        ;;
+      --wifi1|wifi1|1|"")
+        ensure_stack || exit 1
+        IF=$(usb_iface) || { echo "[!] No mt7601u interface. Replug + 'usbwlan on' first." >&2; exit 1; }
+        ;;
+      *)
+        echo "[!] Unknown monitor target '$_tgt'. Use wifi1 or wifi2." >&2; exit 1
+        ;;
+    esac
+    # Band-aware monitor switch (iw set monitor none + optional channel) —
+    # same proven path used by 'dual'. Fails loudly if the driver refuses.
+    set_monitor_iface "$IF" "$CH" || exit 1
+    # re-detect in case the iface name changed during the mode switch
+    case "$_tgt" in
+      --wifi2|wifi2|2) IF=$(usb_iface2 || true) ;;
+      *) IF=$(usb_iface || true) ;;
+    esac
+    [ -n "$IF" ] || { echo "[!] Interface vanished (OTG power?)." >&2; exit 1; }
+    echo "[+] usbwlan MONITOR on $IF (NM unmanaged). Select $IF in airgeddon/wifite."
+    ;;
+  managed)
+    # usage: managed [wifi1|wifi2|--wifi1|--wifi2] (default: auto, DWA-185 preferred)
+    _tgt="${2:-auto}"
+    case "$_tgt" in
+      auto|"")
+        if wifi2_present; then _tgt="wifi2"; else _tgt="wifi1"; fi
+        echo "[*] managed: auto target = $_tgt (DWA-185 preferred when plugged)."
+        ;;
+    esac
+    case "$_tgt" in
+      --wifi2|wifi2|2) ensure_stack2 || exit 1; IF=$(usb_iface2) || { echo "[!] No 88x2bu/wifi2 interface." >&2; exit 1; } ;;
+      --wifi1|wifi1|1) ensure_stack || exit 1; IF=$(usb_iface) || { echo "[!] No mt7601u interface." >&2; exit 1; } ;;
+      *) echo "[!] Unknown managed target '$_tgt'. Use wifi1 or wifi2." >&2; exit 1 ;;
+    esac
+    ip link set "$IF" down 2>/dev/null || true
+    iw dev "$IF" set type managed 2>/dev/null || true
+    ip link set "$IF" up 2>/dev/null || true
+    sleep 2
+    case "$_tgt" in
+      --wifi2|wifi2|2) IF=$(usb_iface2) || { echo "[!] Interface vanished (OTG power?)." >&2; exit 1; } ;;
+      *) IF=$(usb_iface) || { echo "[!] Interface vanished (OTG power?)." >&2; exit 1; } ;;
+    esac
+    ensure_ipc
+    restart_wpa
+    ensure_nm
+    nmcli dev set "$IF" managed yes 2>/dev/null || true
+    ensure_tray_icons
+    echo "[+] usbwlan MANAGED on $IF."
+    ;;
+  dual|both)
+    # usage: dual [wifi1_ch] [wifi2_ch]  (defaults 1 and 36)
+    CH1="${2:-1}"; CH2="${3:-36}"
+    for _ch in "$CH1" "$CH2"; do
+      case "$_ch" in *[!0-9]*) echo "[!] channels must be numbers (got '$CH1' '$CH2')." >&2; exit 1;; esac
+    done
+    ensure_stack || exit 1
+    ensure_stack2 || exit 1
+    IF1=$(usb_iface) || { echo "[!] No mt7601u/wifi1 interface." >&2; exit 1; }
+    IF2=$(usb_iface2) || { echo "[!] No 88x2bu/wifi2 interface." >&2; exit 1; }
+    set_monitor_iface "$IF1" "$CH1" || exit 1
+    set_monitor_iface "$IF2" "$CH2" || exit 1
+    echo "[+] DUAL MONITOR ready:"
+    echo "    wifi1 $IF1 MT7601U 2.4 GHz ch$CH1 (AP works; monitor injection NOT working)"
+    echo "    wifi2 $IF2 DWA-185 2.4+5 GHz ch$CH2 (injection/AP)"
+    echo "    airgeddon: for 2.4 twin use wifi1 primary AP + wifi2 secondary deauth."
+    ;;
+  reload-wifi2|reload2|reset2)
+    # Driver-level reset of the DWA-185 without unplugging. Use when the adapter
+    # came back degraded (12 Mb/s full-speed / monitor TX dead) but USB is fine.
+    # Keeps the proven order (mac80211 stays loaded), renames back to usbwlan0,
+    # re-pins autosuspend and restores the mode it was in (monitor+channel).
+    grep -q "^88x2bu " /proc/modules 2>/dev/null || { echo "[*] 88x2bu not loaded - loading it."; ensure_stack2 || exit 1; }
+    _rif=$(usb_iface2 2>/dev/null || true)
+    _rmode=$(iface_mode_snapshot "$_rif")
+    _rtype="${_rmode%% *}"; _rch="${_rmode#* }"
+    [ -n "${_rif:-}" ] && { nmcli dev disconnect "$_rif" >/dev/null 2>&1 || true; ip link set "$_rif" down 2>/dev/null || true; }
+    if rmmod 88x2bu 2>/dev/null || rmmod rtl88x2bu 2>/dev/null; then
+      echo "[+] 88x2bu unloaded (mac80211/cfg80211 kept)."
+    else
+      echo "[!] 88x2bu busy - stop monitor/AP/airgeddon first, then retry." >&2
+      exit 1
+    fi
+    sleep 2
+    ensure_stack2 || exit 1
+    _nif=$(usb_iface2 2>/dev/null || true)
+    [ -n "${_nif:-}" ] || { echo "[!] driver loaded but no iface yet (replug the dongle)." >&2; exit 1; }
+    echo "[+] back as $_nif, USB $(usb_speed_of "$_nif") Mb/s - $(usb_speed_note "$(usb_speed_of "$_nif")")"
+    case "$_rtype" in
+      monitor) set_monitor_iface "$_nif" "${_rch:-1}" >/dev/null 2>&1 && echo "[+] monitor ch${_rch:-1} restored";;
+      *)       : ;;
+    esac
+    ;;
+  speed|usbspeed)
+    # Link speed per adapter - the earliest sign of an OTG power brownout.
+    _any=0
+    for _pair in "wifi1:$(usb_iface || true)" "wifi2:$(usb_iface2 || true)"; do
+      _n="${_pair%%:*}"; _i="${_pair#*:}"
+      if [ -z "$_i" ]; then echo "$_n: not plugged / no iface"; continue; fi
+      _any=1
+      _sp=$(usb_speed_of "$_i")
+      _port=$(basename "$(dirname "$(readlink -f "/sys/class/net/$_i/device" 2>/dev/null)")" 2>/dev/null)
+      printf '%-6s %-10s port %-6s USB %-5s Mb/s  %s\n' "$_n" "$_i" "${_port:-?}" "$_sp" "$(usb_speed_note "$_sp")"
+    done
+    [ "$_any" = "1" ] || exit 1
+    ;;
+  verify-tx|vtx|tx)
+    # usage: verify-tx [wifi1|wifi2] [channel] [seconds]
+    # On-air proof that an adapter really injects (the only reliable test here).
+    _tgt="${2:-auto}"; _ch="${3:-1}"; _secs="${4:-12}"
+    case "$_tgt" in auto|"") if wifi2_present; then _tgt="wifi2"; else _tgt="wifi1"; fi;; esac
+    case "$_tgt" in
+      --wifi2|wifi2|2) ensure_stack2 || exit 1; _tif=$(usb_iface2) || { echo "[!] No wifi2 iface." >&2; exit 1; }; _cif=$(usb_iface || true) ;;
+      --wifi1|wifi1|1) ensure_stack || exit 1; _tif=$(usb_iface) || { echo "[!] No wifi1 iface." >&2; exit 1; }; _cif=$(usb_iface2 || true) ;;
+      *) echo "[!] Unknown verify-tx target '$_tgt'. Use wifi1 or wifi2." >&2; exit 1 ;;
+    esac
+    [ -n "${_cif:-}" ] || { echo "[!] verify-tx needs the OTHER adapter plugged (it is the capture radio)." >&2; exit 1; }
+    verify_tx_onair "$_tif" "$_cif" "$_ch" "$_secs" || exit 1
+    ;;
+  inject|injection)
+    # usage: inject [wifi1|wifi2]  (default: auto, DWA-185 preferred)
+    #   Quick TX check with aireplay-ng --test on a monitor iface.
+    _tgt="${2:-auto}"
+    case "$_tgt" in
+      auto|"")
+        if wifi2_present; then _tgt="wifi2"; else _tgt="wifi1"; fi
+        ;;
+    esac
+    case "$_tgt" in
+      --wifi2|wifi2|2) ensure_stack2 || exit 1; IF=$(usb_iface2) || { echo "[!] No 88x2bu/wifi2 interface." >&2; exit 1; } ;;
+      --wifi1|wifi1|1) ensure_stack || exit 1; IF=$(usb_iface) || { echo "[!] No mt7601u interface." >&2; exit 1; } ;;
+      *) echo "[!] Unknown inject target '$_tgt'. Use wifi1 or wifi2." >&2; exit 1 ;;
+    esac
+    command -v aireplay-ng >/dev/null 2>&1 || { echo "[!] aireplay-ng not installed (apt install aircrack-ng)." >&2; exit 1; }
+    _iinfo=$(iw dev "$IF" info 2>/dev/null || true)
+    case "$_iinfo" in
+      *"type monitor"*) ;;
+      *) set_monitor_iface "$IF" "" || exit 1 ;;
+    esac
+    echo "[*] aireplay-ng --test on $IF (about 30 s, needs a nearby AP)..."
+    echo "[i] NOTE: --test only counts probe RESPONSES; 0/30 here does NOT mean TX"
+    echo "    is broken. For real proof run: usbwlan verify-tx $_tgt"
+    aireplay-ng --test "$IF" 2>&1 | tail -n 25
+    ;;
+  tray|icons)
+    ensure_tray_icons
+    ;;
+  cell)
+    # Switch internet source to cellwan: disconnect USB WiFi, keep mobile data.
+    _did=0
+    for _t in wifi1 wifi2; do
+      IF=""
+      [ "$_t" = "wifi1" ] && IF=$(usb_iface 2>/dev/null || true)
+      [ "$_t" = "wifi2" ] && IF=$(usb_iface2 2>/dev/null || true)
+      [ -z "$IF" ] && continue
+      if pgrep -x NetworkManager >/dev/null 2>&1; then
+        nmcli dev disconnect "$IF" 2>/dev/null || true
+        # keep NM managing it (managed yes) but disconnected, exactly like
+        # 'on --cell': the tray icon stays useful and 'on' can reconnect.
+        nmcli dev set "$IF" managed yes 2>/dev/null || true
+      fi
+      ip link set "$IF" up 2>/dev/null || true
+      echo "[+] usbwlan cell: $IF ($_t) UP but disconnected (cellwan internet)."
+      _did=1
+    done
+    wifi_internet_off
+    if [ -x /usr/local/bin/cellwan ]; then
+      /usr/local/bin/cellwan on 2>&1 | tail -n 8 || true
+    fi
+    [ "$_did" = "1" ] || echo "[*] No active USB wifi interface."
+    ;;
+  status)
+    echo "--- USB device wifi1 (MT7601U 148f:7601) ---"
+    case "$(lsusb 2>/dev/null || true)" in
+      *148f:7601*) lsusb 2>/dev/null | grep -i "148f:7601";;
+      *) echo "not plugged";;
+    esac
+    echo "--- USB device wifi2 (DWA-185/RTL88x2bu 0bda:b812) ---"
+    case "$(lsusb 2>/dev/null || true)" in
+      *0bda:b812*) lsusb 2>/dev/null | grep -i "0bda:b812";;
+      *) echo "not plugged";;
+    esac
+    echo "--- driver ---"; grep -E "^mt7601u |^88x2bu |^mac80211 |^cfg80211 " /proc/modules 2>/dev/null || echo "stack not loaded"
+    echo "--- interface wifi1 ---"
+    IF=$(usb_iface || true)
+    if [ -n "$IF" ]; then iw dev "$IF" info 2>/dev/null | head -n 8; nmcli -f GENERAL.STATE dev show "$IF" 2>/dev/null | head -n1; else echo "no mt7601u net interface"; fi
+    echo "--- interface wifi2 ---"
+    IF2=$(usb_iface2 || true)
+    if [ -n "$IF2" ]; then iw dev "$IF2" info 2>/dev/null | head -n 8; nmcli -f GENERAL.STATE dev show "$IF2" 2>/dev/null | head -n1; else echo "no 88x2bu/wifi2 net interface"; fi
+    echo "--- USB link speed (brownout check) ---"
+    for _pair in "wifi1:$(usb_iface || true)" "wifi2:$(usb_iface2 || true)"; do
+      _n="${_pair%%:*}"; _i="${_pair#*:}"
+      [ -n "$_i" ] || { echo "$_n: -"; continue; }
+      _sp=$(usb_speed_of "$_i")
+      echo "$_n $_i: ${_sp} Mb/s - $(usb_speed_note "$_sp")"
+    done
+    echo "--- NM device state ---"
+    nmcli -t -f DEVICE,STATE,CONNECTION dev status 2>/dev/null | grep -E "^(usbwlan|p2p-dev-usbwlan)" || echo "no usbwlan device in NM"
+    echo "--- bands / monitor support ---"
+    for _pair in "wifi1:$(usb_iface || true)" "wifi2:$(usb_iface2 || true)"; do
+      _n="${_pair%%:*}"; _i="${_pair#*:}"
+      if [ -z "$_i" ]; then echo "$_n: -"; continue; fi
+      _phy=$(cat "/sys/class/net/$_i/phy80211/name" 2>/dev/null || true)
+      if [ -n "$_phy" ]; then
+        # capture once: grep -q on a pipe + pipefail can return 141 (SIGPIPE)
+        _pinfo=$(iw phy "$_phy" info 2>/dev/null || true)
+        _bands=$(printf '%s\n' "$_pinfo" | grep -cE '^[[:space:]]*Band ' || true)
+        _mon=$(printf '%s\n' "$_pinfo" | grep -cE '\* monitor' || true)
+        # iw prints '5180.0 MHz' on this build: the decimal is optional.
+        _five=$(printf '%s\n' "$_pinfo" | grep -cE '5[0-9]{3}(\.[0-9]+)? MHz' || true)
+        [ "${_mon:-0}" -gt 0 ] 2>/dev/null && _mon=yes || _mon=no
+        [ "${_five:-0}" -gt 0 ] 2>/dev/null && _five=yes || _five=no
+        echo "$_n $_i: ${_bands:-0} band(s), 5GHz=$_five, monitor=$_mon"
+      else
+        echo "$_n $_i: no phy80211 (driver not bound?)"
+      fi
+    done
+    echo "--- module order ---"
+    _ord=$(awk '/^(88x2bu|mt7601u|mac80211|cfg80211) /{printf "%s ", $1}' /proc/modules 2>/dev/null)
+    echo "loaded (newest first): ${_ord:-none}"
+    stack_order_ok
+    case "$?" in
+      0) echo "order: proven (cfg80211 -> mac80211 -> mt7601u -> 88x2bu)" ;;
+      1) echo "order: WRONG (mac80211 newer than 88x2bu) - fix: usbwlan unload-wifi2 && usbwlan load-wifi2" ;;
+      *) echo "order: 88x2bu not loaded" ;;
+    esac
+    echo "--- panel icons (one per adapter) ---"
+    pgrep -af "[u]sbwlan-tray " 2>/dev/null || echo "no usbwlan-tray running"
+    if [ -s /tmp/usbwlan-watch.pid ] && kill -0 "$(cat /tmp/usbwlan-watch.pid 2>/dev/null)" 2>/dev/null; then
+      echo "watch: running (pid $(cat /tmp/usbwlan-watch.pid))"
+    else
+      echo "watch: not running ('usbwlan watch &' or reboot)"
+    fi
+    pgrep -x nm-applet >/dev/null && echo "nm-applet running (legacy single-icon)" || echo "nm-applet stopped"
+    echo "--- services ---"
+    pgrep -x NetworkManager >/dev/null && echo "NM running" || echo "NM stopped"
+    pgrep -x wpa_supplicant >/dev/null && echo "wpa_supplicant running" || echo "wpa_supplicant stopped"
+    echo "--- capability matrix ---"
+    echo "wifi1 MT7601U : 2.4 GHz only | monitor RX yes | injection NO | AP yes | managed yes"
+    echo "wifi2 DWA-185 : 2.4+5 GHz   | monitor yes    | injection 2.4+5 (2.4 proven on-air) | AP 2.4/5 yes | managed yes"
+    echo "both          : load/coexist yes; dual monitor 'usbwlan dual [ch1] [ch2]'"
+    ;;
+  help|-h|--help)
+    cat <<'USAGE'
+usbwlan - MT7601U (wifi1) + DWA-185/RTL88x2BU (wifi2) manager
+
+  on [--wifi [SSID]|--wifi2 [SSID]|--cell] [--force] [--no-scan] [--no-net]
+        Bring adapters up in managed mode (+NM, +one tray icon per adapter).
+        --wifi / --wifi2 : use that adapter for internet (optional SSID)
+        --cell           : keep cellwan, adapters UP but disconnected
+        --force          : allow the destructive builtin->USB stack swap
+        --no-scan        : zero-TX bring-up (no radio scan)
+        --no-net         : no connect at all (UP+managed+icons only)
+        With both adapters up and no explicit choice, asks:
+          1) wifi1  2) wifi2  3) cellwan
+  off [wifi1|wifi2|all]      disconnect + down (driver stays loaded)
+  monitor [wifi1|wifi2] [ch] monitor mode (band-aware; NM unmanaged)
+                             no target = auto (DWA-185 first), or 'monitor 36'
+  managed [wifi1|wifi2]      back to managed + NM + tray icon (auto default)
+  dual [ch1] [ch2]           both adapters monitor (default 1 / 36)
+  inject [wifi1|wifi2]       aireplay-ng --test on a monitor iface
+                             (only counts probe responses - can read 0/30
+                             while TX is fine; prefer verify-tx)
+  verify-tx [wifi1|wifi2] [ch] [secs]
+                             REAL injection proof: captures on the other radio
+                             and counts frames from the tested MAC on air
+  speed                      USB link speed per adapter (12 Mb/s = brownout,
+                             RX works but monitor TX dies -> reload/replug)
+  reload-wifi2               driver-level DWA reset (rmmod+insmod, proven order,
+                             rename back to usbwlan0, restore monitor+channel)
+  cell                       switch internet source to cellwan
+  tray | icons               (re)launch the per-adapter tray icons
+  status                     device/driver/iface/NM/bands/capability report
+  load-wifi1 | load-wifi2    driver-only load (no NM/wpa/interface flap)
+  unload-wifi1|unload-wifi2  unload that driver (cfg80211 kept)
+  heal-wifi1 | heal-wifi2    re-apply canonical rename + autosuspend pin
+  watch [--interval N] [--once] | watch --stop
+                             hotplug keeper: renames a replugged dongle back to
+                             usbwlan0/1 and relaunches its panel icon (no driver
+                             or NM changes). Runs at boot.
+
+  Note: airgeddon refuses an interface that is already in monitor mode.
+  Use 'airgeddon-phone' (which leaves adapters managed) for airgeddon, and
+  'usbwlan monitor' only for tools that expect a ready monitor iface
+  (bettercap, hcxdumptool, mdk4, aircrack-ng, wash).
+USAGE
+    exit 0
+    ;;
+  *)
+    echo "Usage: usbwlan {on [--wifi [SSID]|--wifi2 [SSID]|--cell] [--force] [--no-scan] [--no-net]|off [wifi1|wifi2|all]|monitor [wifi1|wifi2] [ch]|managed [wifi1|wifi2]|dual [ch1] [ch2]|inject [wifi1|wifi2]|verify-tx [wifi1|wifi2] [ch] [secs]|speed|reload-wifi2|cell|tray|status|help|watch [--interval N] [--once]|watch --stop|load-wifi1|load-wifi2|unload-wifi1|unload-wifi2|heal-wifi1|heal-wifi2}"; exit 1;;
+esac

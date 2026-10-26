@@ -1,0 +1,1965 @@
+#!/usr/bin/env python3
+"""usbwlan-tray - one panel wifi icon per USB adapter (wifi1/wifi2).
+
+Runs as: usbwlan-tray <iface> [wifi1|wifi2]
+Left-click  : network chooser (scan, pick, connect).
+Right-click : menu with available/saved networks, rescan, disconnect, editor.
+Connecting : reuses a saved connection when the SSID matches, otherwise asks
+             for the password (WPA/WPA2/WPA3/WEP) and runs nmcli. If the
+             adapter is in monitor mode (unmanaged), it first switches it back
+             with 'usbwlan managed --wifi1|--wifi2'.
+
+Requires: python3-gi, gtk3, NetworkManager (nmcli), running X + tray.
+"""
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import warnings
+
+try:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("GdkPixbuf", "2.0")
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
+except Exception as e:  # noqa: BLE001 - show plain error when tray impossible
+    print(f"[!] usbwlan-tray: Gtk3/gi unavailable: {e}", file=sys.stderr)
+    sys.exit(1)
+
+def debug(*parts):
+    """Debug output only when USBWLAN_DEBUG is set (headless UI tests)."""
+    if os.environ.get("USBWLAN_DEBUG"):
+        print("[dbg]", *parts, file=sys.stderr)
+
+
+IFACE = sys.argv[1] if len(sys.argv) > 1 else ""
+LABEL = sys.argv[2] if len(sys.argv) > 2 else (
+    "wifi2" if os.environ.get("USBWLAN_WIFI2") else "wifi1"
+)
+if not IFACE:
+    print("[!] usage: usbwlan-tray <iface> [wifi1|wifi2]", file=sys.stderr)
+    sys.exit(2)
+
+MANAGED_ARG = "--wifi2" if LABEL == "wifi2" else "--wifi1"
+DRIVERS = (
+    ("88x2bu", "rtl88x2bu", "rtl8812bu")
+    if LABEL == "wifi2"
+    else ("mt7601u",)
+)
+
+
+def dongle_name():
+    """Human dongle identity for the tray tooltip."""
+    drv = None
+    try:
+        drv = os.path.basename(os.readlink(f"/sys/class/net/{IFACE}/device/driver"))
+    except OSError:
+        pass
+    if drv in ("mt7601u",):
+        return "MT7601U (Ralink 148f:7601)"
+    if drv in ("88x2bu", "rtl88x2bu", "rtl8812bu"):
+        return "DWA-185 RTL88x2BU (Realtek 0bda:b812)"
+    if drv:
+        return drv
+    # Unplugged: still show which dongle the icon stands for.
+    if LABEL == "wifi2":
+        return "DWA-185 RTL88x2BU (Realtek 0bda:b812)"
+    if LABEL == "wifi1":
+        return "MT7601U (Ralink 148f:7601)"
+    return IFACE
+
+ICON_OK = "network-wireless-signal-excellent-symbolic"
+ICON_MID = "network-wireless-signal-good-symbolic"
+ICON_LOW = "network-wireless-signal-weak-symbolic"
+ICON_OFF = "network-wireless-signal-none-symbolic"
+ICON_MISS = "network-wireless-offline-symbolic"
+
+
+def nmcli(*args, timeout=25):
+    """Run nmcli, return (rc, stdout, stderr). Never raises."""
+    try:
+        p = subprocess.run(
+            ["nmcli", *args], capture_output=True, text=True, timeout=timeout
+        )
+        return p.returncode, (p.stdout or ""), (p.stderr or "")
+    except Exception as e:  # noqa: BLE001 - tray must never crash on cmd failure
+        return 1, "", str(e)
+
+
+def sh(*cmd, timeout=10):
+    rc, out, err = nmcli(*cmd, timeout=timeout)
+    return out + err
+
+
+def run_out(*cmd, timeout=10):
+    """Run any command, return stdout+stderr ("" when it cannot run)."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (p.stdout or "") + (p.stderr or "")
+    except Exception:  # noqa: BLE001 - info popup must never crash
+        return ""
+
+
+def iface_present():
+    """True when the adapter's netdev still exists (dongle plugged in)."""
+    return os.path.exists(f"/sys/class/net/{IFACE}")
+
+
+def find_current_iface():
+    """Follow the adapter if udev renamed it (wlx<MAC>) or names changed."""
+    try:
+        names = os.listdir("/sys/class/net")
+    except OSError:
+        return None
+    for n in names:
+        try:
+            drv = os.path.basename(
+                os.readlink(f"/sys/class/net/{n}/device/driver")
+            )
+        except OSError:
+            continue
+        if drv in DRIVERS:
+            return n
+    return None
+
+
+def iface_state():
+    st = sh("-t", "-f", "GENERAL.STATE", "dev", "show", IFACE)
+    # order matters: "disconnected" contains "connected"
+    for key in ("disconnected", "unavailable", "unmanaged", "connected"):
+        if key in st:
+            return key
+    try:
+        with open(f"/sys/class/net/{IFACE}/operstate", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return "missing"
+
+
+def active_ssid():
+    out = sh("-t", "-f", "GENERAL.CONNECTION", "dev", "show", IFACE)
+    for line in out.splitlines():
+        if line.startswith("GENERAL.CONNECTION:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+_last_scan = [0.0]
+
+
+def signal_pct():
+    # --rescan no alone left the icon/tooltip showing a stale value (a freshly
+    # connected DWA-185 sat at 27 % while the MT7601U on the same AP showed
+    # 45 %). Refresh the scan cache at most once a minute per adapter: often
+    # enough to be honest, rare enough not to keep both radios off-channel.
+    now = time.time()
+    rescan = "yes" if now - _last_scan[0] > 60 else "no"
+    if rescan == "yes":
+        _last_scan[0] = now
+    out = sh(
+        "-t", "-f", "IN-USE,SIGNAL,SSID",
+        "dev", "wifi", "list", "--rescan", rescan, "ifname", IFACE,
+    )
+    for line in out.splitlines():
+        if line.startswith("*"):
+            parts = line.split(":")
+            if len(parts) >= 2 and parts[1].strip().isdigit():
+                return parts[1].strip()
+    return ""
+
+
+def parse_blocks(text):
+    """Parse nmcli --mode multiline output into [{KEY: value}, ...].
+
+    nmcli may omit blank lines between records, so a repeated key also
+    starts a new record.
+    """
+    blocks, cur = [], {}
+    for line in text.splitlines():
+        if not line.strip():
+            if cur:
+                blocks.append(cur)
+                cur = {}
+            continue
+        if ":" in line:
+            k, v = line.split(":", 1)
+            k, v = k.strip(), v.strip()
+            if k in cur:
+                blocks.append(cur)
+                cur = {}
+            cur[k] = v
+    if cur:
+        blocks.append(cur)
+    return blocks
+
+
+class Net:
+    """One deduped scan result (strongest BSSID per SSID)."""
+
+    __slots__ = (
+        "ssid", "signal", "security", "channel", "bssid", "freq", "saved", "active"
+    )
+
+    def __init__(self, ssid, signal, security, channel, bssid, freq=0,
+                 saved=False, active=False):
+        self.ssid = ssid
+        self.signal = signal
+        self.security = security
+        self.channel = channel
+        self.bssid = bssid
+        self.freq = freq
+        self.saved = saved
+        self.active = active
+
+    @property
+    def band(self):
+        # FREQ is unambiguous; CHAN overlaps between 5 and 6 GHz.
+        if self.freq >= 5925:
+            return "6 GHz"
+        if self.freq >= 3000:
+            return "5 GHz"
+        if self.freq:
+            return "2.4 GHz"
+        try:
+            return "2.4 GHz" if int(self.channel) <= 14 else "5 GHz"
+        except (TypeError, ValueError):
+            return "?"
+
+    @property
+    def band_order(self):
+        return {"2.4 GHz": 0, "5 GHz": 1, "6 GHz": 2}.get(self.band, 3)
+
+    @property
+    def locked(self):
+        return self.security not in ("", "open", "--")
+
+
+def scan_networks(rescan=False, timeout=30, include_hidden=False):
+    """Return [Net] deduped per SSID, strongest first.
+
+    include_hidden keeps APs that broadcast no SSID; they are keyed by BSSID
+    so several hidden APs do not collapse into one "(hidden)" row.
+    """
+    args = [
+        "-m",
+        "multiline",
+        "-f",
+        "IN-USE,SIGNAL,SECURITY,SSID,CHAN,BSSID,FREQ",
+        "dev",
+        "wifi",
+        "list",
+        # --rescan no: use NM's cache instead of firing a radio scan. The tray
+        # polls every 5 s; implicit rescans would be a constant TX storm (and
+        # the Realtek USB path has a hard-reset history under TX bursts).
+        "--rescan",
+        "yes" if rescan else "no",
+        "ifname",
+        IFACE,
+    ]
+    rc, out, err = nmcli(*args, timeout=timeout)
+    if rc != 0 and not out:
+        return []
+    nets = {}
+    for b in parse_blocks(out):
+        ssid = b.get("SSID", "").strip()
+        hidden = not ssid or ssid == "--"
+        if hidden and not include_hidden:
+            continue
+        bssid = b.get("BSSID", "").strip()
+        key = f"\x00{bssid}" if hidden else ssid
+        if hidden:
+            ssid = "(hidden)"
+        try:
+            sig = int(b.get("SIGNAL", "0") or 0)
+        except ValueError:
+            sig = 0
+        sec = b.get("SECURITY", "").strip()
+        if sec in ("", "--"):
+            sec = "open"
+        chan = b.get("CHAN", "").strip()
+        try:
+            freq = int(b.get("FREQ", "0").split()[0])
+        except (ValueError, IndexError):
+            freq = 0
+        in_use = b.get("IN-USE", "").strip() == "*"
+        old = nets.get(key)
+        if old is None:
+            nets[key] = Net(
+                ssid, sig, sec, chan, bssid, freq,
+                bool(saved_for_ssid(ssid)), in_use,
+            )
+        else:
+            # The AP we are associated with is not always the strongest BSSID
+            # of that SSID, so merge the flag instead of replacing the record.
+            if in_use:
+                old.active = True
+            if sig > old.signal:
+                nets[key] = Net(
+                    ssid, sig, sec, chan, bssid, freq,
+                    bool(saved_for_ssid(ssid)), old.active,
+                )
+    # Connected network first, then strongest signal, then name.
+    return sorted(
+        nets.values(), key=lambda n: (not n.active, -n.signal, n.ssid.lower())
+    )
+
+
+_saved_cache = (0.0, [])
+
+
+def saved_wifi(force=False):
+    """Return [(connection_name, ssid)] for saved wifi profiles."""
+    global _saved_cache
+    t, cached = _saved_cache
+    if not force and time.time() - t < 30:
+        return cached
+    rc, out, _ = nmcli("-t", "-f", "NAME,TYPE", "con", "show")
+    res = []
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        name, typ = line.split(":", 1)
+        if typ.strip() not in ("wifi", "802-11-wireless"):
+            continue
+        rc2, ssid, _ = nmcli("-g", "802-11-wireless.ssid", "con", "show", name)
+        ssid = ssid.strip()
+        if ssid:
+            res.append((name.strip(), ssid))
+    res.sort(key=lambda x: x[1].lower())
+    _saved_cache = (time.time(), res)
+    return res
+
+
+def saved_for_ssid(ssid):
+    for name, s in saved_wifi():
+        if s == ssid:
+            return name
+    return None
+
+
+def pick_icon(state, sig):
+    if state != "connected":
+        return ICON_OFF if os.path.exists(f"/sys/class/net/{IFACE}") else ICON_MISS
+    try:
+        s = int(sig or "0")
+    except ValueError:
+        return ICON_MID
+    if s >= 70:
+        return ICON_OK
+    if s >= 40:
+        return ICON_MID
+    return ICON_LOW
+
+
+# ---------------------------------------------------------------- dialogs ---
+def show_error(msg):
+    d = Gtk.MessageDialog(
+        None, 0, Gtk.MessageType.ERROR, Gtk.ButtonsType.CLOSE, "usbwlan"
+    )
+    d.set_title(f"usbwlan {LABEL}")
+    d.format_secondary_text(msg)
+    d.run()
+    d.destroy()
+    return False  # GLib.idle_add: do not repeat
+
+
+def short_error(msg):
+    """Turn an nmcli stderr blob into one readable line."""
+    m = (msg or "connect failed").strip().splitlines()[-1]
+    for pre in ("Error: ", "Connection activation failed: "):
+        while m.startswith(pre):
+            m = m[len(pre):]
+    low = m.lower()
+    if "secrets were required" in low or "wrong password" in low:
+        return "Wrong password (or the network rejected it)."
+    if "no network with ssid" in low or "could not be found" in low:
+        return "Network not in range any more."
+    if "timeout" in low or "timed out" in low:
+        return "Timed out — the network did not answer."
+    if "not authorized" in low or "insufficient privileges" in low:
+        return "Not allowed to change the connection."
+    return m
+
+
+def escape(text):
+    """Escape text for Pango markup."""
+    return GLib.markup_escape_text(str(text if text is not None else ""))
+
+
+_ICON_CACHE = {}
+
+
+def icon_pixbuf(name, size=16):
+    """Cached themed icon as a pixbuf (None when the theme lacks it)."""
+    key = (name, size)
+    if key not in _ICON_CACHE:
+        try:
+            _ICON_CACHE[key] = Gtk.IconTheme.get_default().load_icon(name, size, 0)
+        except Exception:  # noqa: BLE001 - a missing icon must never break the UI
+            _ICON_CACHE[key] = None
+    return _ICON_CACHE[key]
+
+
+def sig_icon_name(sig):
+    if sig <= 0:
+        return ICON_OFF
+    if sig >= 70:
+        return ICON_OK
+    if sig >= 40:
+        return ICON_MID
+    return ICON_LOW
+
+
+def sec_icon_name(security):
+    locked = security not in ("", "open", "--")
+    names = (
+        ("channel-secure-symbolic", "dialog-password-symbolic",
+         "changes-prevent-symbolic")
+        if locked
+        else ("channel-insecure-symbolic", "changes-allow-symbolic",
+              "dialog-information-symbolic")
+    )
+    theme = Gtk.IconTheme.get_default()
+    for n in names:
+        if theme.has_icon(n):
+            return n
+    return names[-1]
+
+
+# --------------------------------------------------------------- config -----
+CFG_PATH = os.path.expanduser("~/.config/usbwlan-tray.json")
+CFG_DEFAULTS = {
+    "refresh": 10,     # seconds between quiet scans, 0 = off
+    "band": "all",     # all | 2.4 | 5
+    "hidden": False,   # list hidden SSIDs
+    "wlanpass": True,  # show the wlanpass button on fh_ rows
+}
+CFG = dict(CFG_DEFAULTS)
+
+
+def load_cfg():
+    cfg = dict(CFG_DEFAULTS)
+    try:
+        with open(CFG_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            for key in CFG_DEFAULTS:
+                if key in data:
+                    cfg[key] = data[key]
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_cfg(cfg):
+    """Write the settings atomically; never raise (a read-only home is fine)."""
+    try:
+        os.makedirs(os.path.dirname(CFG_PATH), exist_ok=True)
+        tmp = CFG_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2, sort_keys=True)
+        os.replace(tmp, CFG_PATH)
+    except OSError:
+        pass
+
+
+CFG = load_cfg()
+
+
+def copy_text(text):
+    cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    cb.set_text(text or "", -1)
+    cb.store()
+
+
+def human_bytes(n):
+    n = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return f"{n:.0f} B"
+
+
+def sysfs_stat(iface, name):
+    try:
+        with open(f"/sys/class/net/{iface}/statistics/{name}",
+                  encoding="utf-8") as f:
+            return int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def iw_link(iface):
+    """Parse 'iw dev <if> link' into {bssid, ssid, freq, signal, bitrate}."""
+    out = run_out("iw", "dev", iface, "link", timeout=8)
+    info = {}
+    if not out:
+        return info
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("Connected to "):
+            parts = line.split()
+            if len(parts) >= 3:
+                info["bssid"] = parts[2]
+        elif line.startswith("SSID:"):
+            info["ssid"] = line.split(":", 1)[1].strip()
+        elif line.startswith("freq:"):
+            info["freq"] = line.split(":", 1)[1].strip()
+        elif line.startswith("signal:"):
+            info["signal"] = line.split(":", 1)[1].strip()
+        elif line.startswith("tx bitrate:"):
+            info["bitrate"] = line.split(":", 1)[1].strip()
+    return info
+
+
+def freq_band_channel(freq):
+    """(band label, channel) from a frequency in MHz."""
+    try:
+        f = float(freq)
+    except (TypeError, ValueError):
+        return "", ""
+    if f >= 5925:
+        return "6 GHz", str(int((f - 5950) / 5))
+    if f >= 5000:
+        return "5 GHz", str(int((f - 5000) / 5))
+    if f >= 2400:
+        return "2.4 GHz", str(int((f - 2407) / 5))
+    return "", ""
+
+
+def driver_info(iface):
+    drv = src = ""
+    try:
+        drv = os.path.basename(
+            os.readlink(f"/sys/class/net/{iface}/device/driver")
+        )
+    except OSError:
+        pass
+    if drv:
+        try:
+            with open(f"/sys/module/{drv}/srcversion", encoding="utf-8") as f:
+                src = f.read().strip()
+        except OSError:
+            pass
+    return drv, src
+
+
+def dhcp_gateway(iface):
+    """Router from the DHCP lease.
+
+    Android policy routing makes 192.168.1.1 resolve through the mobile-data
+    table, so the kernel rejects 'default via <gw> dev usbwlanX' ("Nexthop has
+    invalid gateway") and NM ends up with IP4.GATEWAY = --. The lease still
+    carries the real router, so show that instead of an empty row.
+    """
+    rc, out, _ = nmcli("-m", "multiline", "-f", "DHCP4", "dev", "show", iface,
+                       timeout=10)
+    for line in out.splitlines():
+        key, _, val = line.partition(":")
+        val = val.strip()
+        if key.strip().endswith("routers") and val:
+            return val.split()[0]
+        if val.startswith("routers"):
+            return val.partition("=")[2].strip().split()[0]
+    return ""
+
+
+def has_default_route(iface):
+    try:
+        with open("/proc/net/route", encoding="utf-8") as f:
+            next(f)
+            for line in f:
+                parts = line.split()
+                if len(parts) > 2 and parts[0] == iface and parts[1] == "00000000":
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def conn_info(iface):
+    """[(section, [(label, value), ...]), ...] for the connection-info popup."""
+    rc, out, _ = nmcli(
+        "-m", "multiline", "-f",
+        "GENERAL.STATE,GENERAL.CONNECTION,GENERAL.HWADDR,"
+        "IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,IP6.ADDRESS,IP6.GATEWAY",
+        "dev", "show", iface, timeout=10,
+    )
+    g, v4, v6, dns = {}, [], [], []
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key, val = key.strip(), val.strip()
+        if not val or val == "--":
+            continue
+        if key.startswith("IP4.ADDRESS"):
+            v4.append(val)
+        elif key.startswith("IP6.ADDRESS"):
+            v6.append(val)
+        elif key.startswith("IP4.DNS"):
+            dns.append(val)
+        else:
+            g[key] = val
+
+    link = iw_link(iface)
+    ap = active_ap_details()
+    band, chan = freq_band_channel(link.get("freq", ""))
+    drv, src = driver_info(iface)
+    try:
+        mtu = open(f"/sys/class/net/{iface}/mtu", encoding="utf-8").read().strip()
+    except OSError:
+        mtu = ""
+
+    def stat(name):
+        return sysfs_stat(iface, name)
+
+    adapter = [
+        ("Interface", f"{LABEL} · {iface}"),
+        ("Dongle", dongle_name()),
+        ("State", g.get("GENERAL.STATE", iface_state())),
+        ("Profile", g.get("GENERAL.CONNECTION", "")),
+        ("MAC", g.get("GENERAL.HWADDR", "")),
+        ("MTU", mtu),
+        ("Driver", f"{drv} ({src})" if drv and src else drv),
+    ]
+    wifi = [
+        ("SSID", link.get("ssid", "") or ap.get("SSID", "")),
+        ("BSSID", link.get("bssid", "") or ap.get("BSSID", "")),
+        ("Band", f"{band} · ch {chan}" if band else ""),
+        ("Signal", link.get("signal", "") or
+         (f"{ap.get('SIGNAL')}%" if ap.get("SIGNAL") else "")),
+        ("Tx bitrate", link.get("bitrate", "") or ap.get("RATE", "")),
+        ("Security", ap.get("SECURITY", "")),
+    ]
+    ipv4 = [
+        ("Address", "\n".join(v4)),
+        ("Gateway", g.get("IP4.GATEWAY", "") or dhcp_gateway(iface)),
+        ("Default route", "yes" if has_default_route(iface) else
+                          "no (Android policy routing keeps mobile data)"),
+        ("DNS", "\n".join(dns)),
+    ]
+    ipv6 = [("Address", "\n".join(v6))]
+    traffic = [
+        ("Received", f"{human_bytes(stat('rx_bytes'))} · "
+                     f"{stat('rx_packets'):,} packets"),
+        ("Sent", f"{human_bytes(stat('tx_bytes'))} · "
+                 f"{stat('tx_packets'):,} packets"),
+        ("Errors", f"rx {stat('rx_errors'):,} · tx {stat('tx_errors'):,}"),
+        ("Dropped", f"rx {stat('rx_dropped'):,} · tx {stat('tx_dropped'):,}"),
+    ]
+    return [
+        ("Adapter", [(k, v) for k, v in adapter if v]),
+        ("Wi-Fi link", [(k, v) for k, v in wifi if v]),
+        ("IPv4", [(k, v) for k, v in ipv4 if v]),
+        ("IPv6", [(k, v) for k, v in ipv6 if v]),
+        ("Traffic", traffic),
+    ]
+
+
+def open_conn_info(parent=None):
+    """Connection info popup: addresses, DNS, link, driver, counters."""
+    d = Gtk.Dialog(
+        title=f"{LABEL} · {IFACE} — connection info",
+        transient_for=parent, modal=True,
+    )
+    d.set_default_size(560, 720)
+    d.add_buttons("Copy", 1, "Refresh", 2, "Close", Gtk.ResponseType.CLOSE)
+    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    body.set_border_width(14)
+    sw = Gtk.ScrolledWindow()
+    sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    sw.set_hexpand(True)
+    sw.set_vexpand(True)  # without this the dialog only shows the first 46 px
+    sw.add(body)
+    d.get_content_area().add(sw)
+    text = [""]
+
+    def build():
+        # Rebuilds happen every 3 s; keep the reader's scroll position and
+        # never let a freshly created label steal focus (that would jump the
+        # view to the last row).
+        pos = sw.get_vadjustment().get_value()
+        for w in body.get_children():
+            w.destroy()
+        sections = conn_info(IFACE)
+        blob = [f"{LABEL} · {IFACE} — connection info"]
+        for title, rows in sections:
+            head = Gtk.Label(xalign=0)
+            head.set_markup(f"<b>{escape(title)}</b>")
+            head.set_margin_top(10)
+            body.add(head)
+            grid = Gtk.Grid(column_spacing=16, row_spacing=4)
+            grid.set_margin_start(8)
+            blob.append(f"\n[{title}]")
+            for i, (k, v) in enumerate(rows):
+                kl = Gtk.Label(xalign=0, yalign=0)
+                kl.set_markup(
+                    f"<small><span foreground='#666666'>{escape(k)}</span>"
+                    "</small>"
+                )
+                vl = Gtk.Label(xalign=0, yalign=0)
+                vl.set_selectable(True)
+                vl.set_can_focus(False)
+                vl.set_line_wrap(True)
+                vl.set_markup(f"<small>{escape(v)}</small>")
+                grid.attach(kl, 0, i, 1, 1)
+                grid.attach(vl, 1, i, 1, 1)
+                blob.append(f"{k}: {v}")
+            body.add(grid)
+        body.show_all()
+        text[0] = "\n".join(blob)
+        debug("info rows", [(t, len(r)) for t, r in sections])
+        sw.get_vadjustment().set_value(pos)
+
+    build()
+    d.show_all()
+    d.grab_focus()
+    GLib.idle_add(lambda: (sw.get_vadjustment().set_value(0), False)[1])
+    timer = GLib.timeout_add_seconds(3, lambda: (build(), True)[1])
+    while True:
+        r = d.run()
+        if r == 1:
+            copy_text(text[0])
+            continue
+        if r == 2:
+            build()
+            continue
+        break
+    if timer:
+        GLib.source_remove(timer)
+    d.destroy()
+
+
+def open_settings(parent, cfg, on_apply=None):
+    """Chooser settings: refresh interval, band filter, hidden, wlanpass."""
+    d = Gtk.Dialog(
+        title="Wi-Fi chooser settings", transient_for=parent, modal=True
+    )
+    d.add_buttons("Cancel", Gtk.ResponseType.CANCEL,
+                  "Save", Gtk.ResponseType.OK)
+    d.set_default_response(Gtk.ResponseType.OK)
+    grid = Gtk.Grid(column_spacing=16, row_spacing=14, border_width=16)
+    grid.set_hexpand(True)
+    d.get_content_area().add(grid)
+
+    def caption(text, top=False):
+        lbl = Gtk.Label(xalign=0)
+        lbl.set_markup(f"<b>{escape(text)}</b>" if top else escape(text))
+        return lbl
+
+    refresh = Gtk.ComboBoxText()
+    for val, txt in ((0, "Off"), (5, "5 s"), (10, "10 s"), (20, "20 s"),
+                     (30, "30 s"), (60, "60 s")):
+        refresh.append(str(val), txt)
+    refresh.set_active_id(str(cfg.get("refresh", 10)))
+    band = Gtk.ComboBoxText()
+    for val, txt in (("all", "All bands"), ("2.4", "2.4 GHz only"),
+                     ("5", "5 / 6 GHz only")):
+        band.append(val, txt)
+    band.set_active_id(cfg.get("band", "all"))
+    hidden = Gtk.CheckButton(label="List hidden networks")
+    hidden.set_active(bool(cfg.get("hidden")))
+    wlp = Gtk.CheckButton(label="Show wlanpass button on fh_ networks")
+    wlp.set_active(bool(cfg.get("wlanpass")))
+
+    rows = (
+        ("Background rescan", refresh, "Quiet cache refresh; 0 disables it"),
+        ("Default band filter", band, "Toolbar combo overrides it per session"),
+        ("Hidden networks", hidden, "Show APs that do not broadcast an SSID"),
+        ("wlanpass", wlp, "One-click connect using the SSID-derived key"),
+    )
+    for i, (title, widget, hint) in enumerate(rows):
+        lbl = Gtk.Label(xalign=0, yalign=0)
+        lbl.set_markup(f"<b>{escape(title)}</b>")
+        hint_lbl = Gtk.Label(xalign=0, yalign=0)
+        hint_lbl.set_markup(f"<small>{escape(hint)}</small>")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        box.pack_start(lbl, False, False, 0)
+        box.pack_start(hint_lbl, False, False, 0)
+        grid.attach(box, 0, i, 1, 1)
+        widget.set_halign(Gtk.Align.START)
+        grid.attach(widget, 1, i, 1, 1)
+
+    d.show_all()
+    r = d.run()
+    if r == Gtk.ResponseType.OK:
+        cfg["refresh"] = int(refresh.get_active_id() or 0)
+        cfg["band"] = band.get_active_id() or "all"
+        cfg["hidden"] = hidden.get_active()
+        cfg["wlanpass"] = wlp.get_active()
+        save_cfg(cfg)
+        if on_apply is not None:
+            on_apply()
+    d.destroy()
+
+
+def run_async(cmd, on_done=None, timeout=60):
+    """Run a command off the UI thread; on_done(ok, msg) on the GTK thread."""
+
+    def worker():
+        ok, msg = True, ""
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True,
+                               timeout=timeout)
+            if p.returncode != 0:
+                ok = False
+                lines = (p.stderr or p.stdout or "").strip().splitlines()
+                msg = lines[-1] if lines else f"exit {p.returncode}"
+        except Exception as e:  # noqa: BLE001
+            ok, msg = False, str(e)
+        if on_done is not None:
+            GLib.idle_add(on_done, ok, msg)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def fh_password(ssid):
+    """wlanpass rule: fh_XXXXXX[_5G] -> "wlan" + complement of each nibble.
+
+    Same derivation as /usr/local/bin/wlanpass, so the chooser can connect
+    to the user's fh_ access points without asking for the key.
+    """
+    m = re.fullmatch(r"fh_([0-9a-fA-F]{6})(?:_5G)?", (ssid or "").strip())
+    if not m:
+        return None
+    return "wlan" + "".join(format(15 - int(c, 16), "x") for c in m.group(1))
+
+
+def ask_password(ssid, security, parent=None, band="", preset=""):
+    """Password prompt with a show toggle and a Caps-Lock warning."""
+    d = Gtk.Dialog(title="Wi-Fi password", transient_for=parent, modal=True)
+    d.add_buttons(
+        "Cancel", Gtk.ResponseType.CANCEL, "Connect", Gtk.ResponseType.OK
+    )
+    d.set_default_response(Gtk.ResponseType.OK)
+    d.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+    box = d.get_content_area()
+    box.set_spacing(10)
+    box.set_border_width(16)
+
+    head = Gtk.Label(xalign=0)
+    head.set_markup(f"<b>{escape(ssid)}</b>")
+    box.add(head)
+    meta = " · ".join(x for x in (security, band) if x)
+    sub = Gtk.Label(xalign=0)
+    sub.set_markup(f"<small>{escape(meta)}</small>")
+    box.add(sub)
+
+    entry = Gtk.Entry()
+    entry.set_visibility(False)
+    entry.set_activates_default(True)
+    entry.set_placeholder_text("Network password")
+    if preset:
+        entry.set_text(preset)
+        hint = Gtk.Label(xalign=0)
+        hint.set_markup("<small>Key derived from the SSID (wlanpass)</small>")
+        box.add(hint)
+    box.add(entry)
+
+    show = Gtk.CheckButton(label="Show password")
+    show.connect("toggled", lambda w: entry.set_visibility(w.get_active()))
+    box.add(show)
+
+    caps = Gtk.Label(xalign=0)
+    caps.set_markup("<small>Caps Lock is on</small>")
+    caps.set_no_show_all(True)
+    box.add(caps)
+
+    def on_key(_w, event):
+        caps.set_visible(bool(event.state & Gdk.ModifierType.LOCK_MASK))
+        return False
+
+    entry.connect("key-press-event", on_key)
+    d.show_all()
+    r = d.run()
+    pw = entry.get_text()
+    d.destroy()
+    return pw if r == Gtk.ResponseType.OK and pw else None
+
+
+def run_connect(cmd, ssid, on_done=None):
+    """Run an nmcli connect command off the UI thread.
+
+    on_done(ok, message) is invoked on the GTK thread. Without it a failure
+    opens the usual error dialog (tray-menu path).
+    """
+
+    def worker():
+        ok, msg = True, ""
+        try:
+            # If the adapter was left in monitor/unmanaged mode (or NM is down),
+            # bring it back to managed first so nmcli can use it.
+            if iface_state() not in ("connected", "disconnected"):
+                subprocess.run(
+                    ["usbwlan", "managed", MANAGED_ARG],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if p.returncode != 0:
+                ok = False
+                lines = (p.stderr or p.stdout or "").strip().splitlines()
+                msg = lines[-1] if lines else f"nmcli exit {p.returncode}"
+        except Exception as e:  # noqa: BLE001
+            ok, msg = False, str(e)
+        saved_wifi(force=True)
+        if on_done is not None:
+            GLib.idle_add(on_done, ok, msg)
+        elif not ok:
+            GLib.idle_add(show_error, f"{ssid}: {msg}")
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def connect_saved(name, ssid, on_done=None):
+    """Bring up a saved connection on this adapter.
+
+    nmcli rejects 'con up id <name> ifname <iface>' when the saved
+    connection is pinned to a different interface name (e.g. 'wlan0'
+    before the usbwlan rename). Only then rebind it; a profile with an
+    empty interface-name already works on either adapter.
+    """
+    _rc, cur, _ = nmcli(
+        "-g", "connection.interface-name", "con", "show", "id", name
+    )
+    cur = cur.strip()
+    if cur and cur != IFACE:
+        subprocess.run(
+            ["nmcli", "con", "modify", "id", name,
+             "connection.interface-name", IFACE],
+            capture_output=True, text=True, timeout=30,
+        )
+    run_connect(
+        ["nmcli", "con", "up", "id", name, "ifname", IFACE], ssid,
+        on_done=on_done,
+    )
+
+
+def build_connect(ssid, security, parent=None, band="", preset=None):
+    """Return start(on_done) for this network, or None when nothing to do.
+
+    The password prompt happens here, before any spinner starts, so the
+    caller can keep its busy state clean. None = cancelled or unsupported.
+    """
+    if "802.1X" in security or "EAP" in security:
+        show_error(f"{ssid}: enterprise network — use Connection editor.")
+        return None
+    name = saved_for_ssid(ssid)
+    if name:
+        return lambda on_done=None: connect_saved(name, ssid, on_done=on_done)
+    if security in ("open", "", "--"):
+        return lambda on_done=None: run_connect(
+            ["nmcli", "dev", "wifi", "connect", ssid, "ifname", IFACE],
+            ssid,
+            on_done=on_done,
+        )
+    pw = ask_password(ssid, security, parent=parent, band=band,
+                      preset=preset or "")
+    if not pw:
+        return None
+    cmd = ["nmcli", "dev", "wifi", "connect", ssid, "password", pw,
+           "ifname", IFACE]
+    if security.startswith("WEP"):
+        cmd += ["wep-key-type", "key"]
+    return lambda on_done=None: run_connect(cmd, ssid, on_done=on_done)
+
+
+def connect_direct(ssid, pw, on_done=None):
+    """Connect with an already-known key (the wlanpass row button)."""
+    run_connect(
+        ["nmcli", "dev", "wifi", "connect", ssid, "password", pw,
+         "ifname", IFACE],
+        ssid,
+        on_done=on_done,
+    )
+
+
+def connect_flow(ssid, security, parent=None, band="", on_done=None):
+    """Prompt if needed and start a connect. Returns True when started."""
+    start = build_connect(ssid, security, parent=parent, band=band)
+    if start is None:
+        return False
+    start(on_done)
+    return True
+
+
+def open_chooser(_w=None, *_a):
+    """Scan -> filter -> pick -> connect. The tray's left-click action."""
+    alive = [True]
+    scanning = [False]
+    all_nets = []
+    timer = [0]
+    last_scan = [""]
+
+    d = Gtk.Dialog(title=f"{LABEL} · {IFACE} — Wi-Fi networks")
+    d.set_default_size(720, 580)
+    d.set_position(Gtk.WindowPosition.CENTER)
+
+    area = d.get_content_area()
+    area.set_spacing(0)
+
+    # ---- header ------------------------------------------------------
+    head = Gtk.Box(spacing=12)
+    head.set_border_width(14)
+    head_img = Gtk.Image.new_from_icon_name(ICON_OK, Gtk.IconSize.DIALOG)
+    head.pack_start(head_img, False, False, 0)
+    head_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    title = Gtk.Label(xalign=0)
+    title.set_markup(f"<b>{escape(LABEL)} · {escape(IFACE)}</b>")
+    subtitle = Gtk.Label(xalign=0)
+    subtitle.set_markup(f"<small>{escape(dongle_name())}</small>")
+    head_txt.pack_start(title, False, False, 0)
+    head_txt.pack_start(subtitle, False, False, 0)
+    head.pack_start(head_txt, True, True, 0)
+    state_lbl = Gtk.Label(xalign=1)
+    head.pack_end(state_lbl, False, False, 0)
+    area.pack_start(head, False, False, 0)
+    area.pack_start(Gtk.Separator(), False, False, 0)
+
+    def update_identity():
+        title.set_markup(f"<b>{escape(LABEL)} · {escape(IFACE)}</b>")
+        subtitle.set_markup(f"<small>{escape(dongle_name())}</small>")
+        d.set_title(f"{LABEL} · {IFACE} — Wi-Fi networks")
+
+    def update_state():
+        if not iface_present():
+            state_lbl.set_markup(
+                "<small><span foreground='#b26a00'>unplugged</span></small>"
+            )
+            head_img.set_from_icon_name(ICON_MISS, Gtk.IconSize.DIALOG)
+            rescan_btn.set_sensitive(False)
+            connect_btn.set_sensitive(False)
+            return
+        st = iface_state()
+        color = {
+            "connected": "#2e7d32",
+            "unmanaged": "#b26a00",
+            "unavailable": "#b26a00",
+            "dormant": "#b26a00",
+        }.get(st, "#666666")
+        txt = st
+        ssid = active_ssid()
+        if ssid and ssid != "--":
+            txt += f" · {ssid}"
+        state_lbl.set_markup(
+            f"<small><span foreground='{color}'>{escape(txt)}</span></small>"
+        )
+        head_img.set_from_icon_name(
+            pick_icon(st, signal_pct() if st == "connected" else ""),
+            Gtk.IconSize.DIALOG,
+        )
+        rescan_btn.set_sensitive(not scanning[0])
+        update_connect_sensitive()
+
+    # ---- toolbar -----------------------------------------------------
+    bar = Gtk.Box(spacing=8)
+    bar.set_border_width(10)
+    search = Gtk.SearchEntry()
+    search.set_placeholder_text("Search networks…")
+    bar.pack_start(search, True, True, 0)
+    saved_only = Gtk.CheckButton(label="Saved only")
+    bar.pack_start(saved_only, False, False, 0)
+    band_box = Gtk.ComboBoxText()
+    band_box.append("all", "All bands")
+    band_box.append("2.4", "2.4 GHz")
+    band_box.append("5", "5 GHz")
+    band_box.set_active_id(CFG["band"])
+    band_box.set_tooltip_text("Band filter")
+    bar.pack_start(band_box, False, False, 0)
+    rescan_btn = Gtk.Button()
+    rescan_btn.add(
+        Gtk.Image.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
+    )
+    rescan_btn.set_tooltip_text("Scan again (real radio scan)")
+    bar.pack_start(rescan_btn, False, False, 0)
+    gear_btn = Gtk.Button()
+    gear_btn.add(
+        Gtk.Image.new_from_icon_name(
+            "emblem-system-symbolic", Gtk.IconSize.BUTTON
+        )
+    )
+    gear_btn.set_tooltip_text("Settings")
+    bar.pack_start(gear_btn, False, False, 0)
+    area.pack_start(bar, False, False, 0)
+
+    # ---- network list ------------------------------------------------
+    # 0 signal pixbuf | 1 signal int | 2 ssid | 3 ssid markup | 4 security
+    # 5 security icon | 6 band | 7 band order | 8 channel | 9 bssid
+    # 10 saved | 11 "NN%" | 12 rank (connected first, then strongest)
+    # 13 wlanpass icon | 14 wlanpass markup | 15 wlanpass key | 16 tooltip
+    store = Gtk.ListStore(
+        GdkPixbuf.Pixbuf, int, str, str, str, str, str, int, str, str, bool, str,
+        int, str, str, str, str,
+    )
+    view = Gtk.TreeView(model=store)
+    view.set_enable_search(False)
+    view.set_tooltip_column(16)
+    view.add_events(Gdk.EventMask.POINTER_MOTION_MASK)
+
+    col = Gtk.TreeViewColumn("", Gtk.CellRendererPixbuf(), pixbuf=0)
+    col.set_sort_column_id(1)
+    col.set_min_width(36)
+    view.append_column(col)
+
+    col = Gtk.TreeViewColumn("Network", Gtk.CellRendererText(), markup=3)
+    col.set_sort_column_id(2)
+    col.set_min_width(240)
+    col.set_expand(True)
+    view.append_column(col)
+
+    # One-click connect for fh_XXXXXX networks: the key is derivable, so the
+    # row carries its own "wlanpass" button instead of a password prompt.
+    act_col = Gtk.TreeViewColumn("")
+    act_pb = Gtk.CellRendererPixbuf()
+    act_txt = Gtk.CellRendererText()
+    act_col.pack_start(act_pb, False)
+    act_col.add_attribute(act_pb, "icon-name", 13)
+    act_col.pack_start(act_txt, True)
+    act_col.add_attribute(act_txt, "markup", 14)
+    act_col.set_min_width(104)
+    act_col.set_visible(bool(CFG["wlanpass"]))
+    view.append_column(act_col)
+
+    col = Gtk.TreeViewColumn("Security")
+    sec_pb = Gtk.CellRendererPixbuf()
+    sec_txt = Gtk.CellRendererText()
+    col.pack_start(sec_pb, False)
+    col.add_attribute(sec_pb, "icon-name", 5)
+    col.pack_start(sec_txt, True)
+    col.add_attribute(sec_txt, "text", 4)
+    col.set_sort_column_id(4)
+    col.set_min_width(130)
+    view.append_column(col)
+
+    col = Gtk.TreeViewColumn("Band", Gtk.CellRendererText(), text=6)
+    col.set_sort_column_id(7)
+    col.set_min_width(70)
+    view.append_column(col)
+
+    col = Gtk.TreeViewColumn("Ch", Gtk.CellRendererText(), text=8)
+    col.set_sort_column_id(8)
+    col.set_min_width(45)
+    view.append_column(col)
+
+    col = Gtk.TreeViewColumn("Signal", Gtk.CellRendererText(), text=11)
+    col.set_sort_column_id(12)
+    col.set_min_width(60)
+    view.append_column(col)
+
+    store.set_sort_column_id(12, Gtk.SortType.ASCENDING)
+
+    sw = Gtk.ScrolledWindow()
+    sw.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+    sw.set_shadow_type(Gtk.ShadowType.IN)
+    sw.add(view)
+    area.pack_start(sw, True, True, 0)
+
+    details = Gtk.Label(xalign=0)
+    details.set_ellipsize(Pango.EllipsizeMode.END)
+    details.set_margin_start(12)
+    details.set_margin_end(12)
+    details.set_margin_top(6)
+    details.set_markup("<small>Select a network for details</small>")
+    area.pack_start(details, False, False, 0)
+
+    # ---- bottom bar --------------------------------------------------
+    bottom = Gtk.Box(spacing=10)
+    bottom.set_border_width(10)
+    spinner = Gtk.Spinner()
+    status = Gtk.Label(xalign=0)
+    status.set_ellipsize(Pango.EllipsizeMode.END)
+    bottom.pack_start(spinner, False, False, 0)
+    bottom.pack_start(status, True, True, 0)
+    connect_btn = Gtk.Button(label="Connect")
+    connect_btn.get_style_context().add_class("suggested-action")
+    bottom.pack_end(connect_btn, False, False, 0)
+    close_btn = Gtk.Button(label="Close")
+    close_btn.connect("clicked", lambda *_: d.response(Gtk.ResponseType.CLOSE))
+    bottom.pack_end(close_btn, False, False, 0)
+    disc_btn = Gtk.Button(label="Disconnect")
+    disc_btn.set_tooltip_text("Disconnect this adapter")
+    bottom.pack_end(disc_btn, False, False, 0)
+    area.pack_start(bottom, False, False, 0)
+
+    def row_for(n):
+        name = escape(n.ssid)
+        if n.saved:
+            name = (f"<b>{name}</b> "
+                    "<span foreground='#c9a227' size='small'>★</span>")
+        if n.active:
+            name = (f"{name} "
+                    "<span foreground='#2e7d32' size='small'>●</span>")
+        key = fh_password(n.ssid)
+        return [
+            icon_pixbuf(sig_icon_name(n.signal)),
+            n.signal,
+            n.ssid,
+            name,
+            n.security,
+            sec_icon_name(n.security),
+            n.band,
+            n.band_order,
+            n.channel,
+            n.bssid,
+            n.saved,
+            f"{n.signal}%" if n.signal > 0 else "—",
+            (0 if n.active else 1000) - n.signal,
+            "dialog-password-symbolic" if key else "",
+            ("<span foreground='#1565c0' size='small'><b>wlanpass</b>"
+             "</span>") if key else "",
+            key or "",
+            (f"wlanpass key {key} — click to connect" if key else ""),
+        ]
+
+    def selected_iter():
+        _model, it = view.get_selection().get_selected()
+        return it
+
+    def update_connect_sensitive():
+        present = iface_present()
+        connect_btn.set_sensitive(present and selected_iter() is not None)
+        disc_btn.set_sensitive(
+            present and iface_state() in ("connected", "dormant")
+        )
+
+    def update_details(*_a):
+        update_connect_sensitive()
+        it = selected_iter()
+        if it is None:
+            details.set_markup("<small>Select a network for details</small>")
+            return
+        r = store[it]
+        bits = [
+            x for x in (
+                r[9] or "hidden BSSID",
+                f"ch {r[8]}" if r[8] else "",
+                r[6],
+                r[4],
+                f"{r[1]}%",
+                f"wlanpass {r[15]}" if r[15] else "",
+                "saved profile" if r[10] else "",
+            ) if x
+        ]
+        details.set_markup(f"<small>{escape(' · '.join(bits))}</small>")
+
+    # Last rows written to the store, so an unchanged scan does not rebuild
+    # the list (a rebuild drops the selection and flickers under the cursor).
+    rows_cache = []
+    # None = show the "N networks" counter; "ok"/"err" = keep a connect
+    # message on screen until the next user action.
+    status_kind = [None]
+
+    def set_status(text=None, markup=None, kind=None):
+        status_kind[0] = kind
+        if kind != "err":
+            status.set_tooltip_text("")
+        if markup is not None:
+            status.set_markup(markup)
+        else:
+            status.set_text(text or "")
+
+    def update_count(shown, total=None):
+        if total is None:
+            total = len(all_nets)
+        if status_kind[0] is not None or not total:
+            return
+        extra = f" of {total}" if shown != total else ""
+        word = "network" if shown == 1 else "networks"
+        when = f" · {last_scan[0]}" if last_scan[0] else ""
+        status.set_text(f"{shown}{extra} {word}{when}")
+
+    def rebuild(reset_status=False):
+        if reset_status:
+            status_kind[0] = None
+        query = search.get_text().strip().lower()
+        only_saved = saved_only.get_active()
+        band = band_box.get_active_id() or "all"
+        pool = []
+        for n in all_nets:
+            if band == "2.4" and n.band != "2.4 GHz":
+                continue
+            if band == "5" and n.band not in ("5 GHz", "6 GHz"):
+                continue
+            pool.append(n)
+        rows = []
+        for n in pool:
+            if query and query not in n.ssid.lower():
+                continue
+            if only_saved and not n.saved:
+                continue
+            rows.append(row_for(n))
+        if rows == rows_cache and not reset_status:
+            update_count(len(rows), len(pool))
+            return
+        keep = None
+        it = selected_iter()
+        if it is not None:
+            keep = store[it][2]
+        rows_cache[:] = rows
+        store.clear()
+        for r in rows:
+            store.append(r)
+        if keep is not None:
+            for row in store:
+                if row[2] == keep:
+                    view.get_selection().select_iter(row.iter)
+                    break
+        update_count(len(rows), len(pool))
+        update_details()
+
+    def set_scanning(on):
+        scanning[0] = on
+        rescan_btn.set_sensitive(not on)
+        if on:
+            spinner.start()
+        else:
+            spinner.stop()
+
+    def fill(nets, chain=False):
+        if not alive[0]:
+            return False
+        set_scanning(False)
+        all_nets[:] = nets
+        last_scan[0] = time.strftime("%H:%M")
+        rebuild()
+        if not nets:
+            set_status(text="No networks found — try Rescan.")
+        update_state()
+        # Show NM's cache instantly, then run the real radio scan behind it:
+        # a hardware scan takes 5-15 s on these dongles and an empty window
+        # for that long feels broken.
+        if chain:
+            scan(True)
+        return False
+
+    def scan(rescan, quiet=False, chain=False):
+        if scanning[0] or not alive[0]:
+            return
+        if not iface_present():
+            set_scanning(False)
+            set_status(text="Adapter unplugged — plug it back in to scan.")
+            update_state()
+            return
+        scanning[0] = True
+        if not quiet:
+            spinner.start()
+            rescan_btn.set_sensitive(False)
+            set_status(text="Scanning…")
+
+        def worker():
+            GLib.idle_add(
+                fill,
+                scan_networks(rescan=rescan, include_hidden=CFG["hidden"]),
+                chain,
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def set_busy(busy):
+        for w in (search, saved_only, rescan_btn, view, connect_btn):
+            w.set_sensitive(not busy)
+        if busy:
+            spinner.start()
+        else:
+            spinner.stop()
+            update_connect_sensitive()
+
+    def connect_started(ssid, note=""):
+        """Mark the UI busy and return the on_done handler for this connect."""
+        set_busy(True)
+        tag = f" ({escape(note)})" if note else ""
+        set_status(
+            markup=f"Connecting to <b>{escape(ssid)}</b>{tag}…", kind="busy"
+        )
+
+        def done(ok, msg):
+            if not alive[0]:
+                return False
+            set_busy(False)
+            debug(f"connect done ok={ok} msg={msg!r}")
+            if ok:
+                set_status(
+                    markup="<span foreground='#2e7d32'>Connected to "
+                           f"<b>{escape(ssid)}</b></span>",
+                    kind="ok",
+                )
+                status.set_tooltip_text("")
+                update_state()
+                GLib.timeout_add(
+                    900,
+                    lambda: (d.response(Gtk.ResponseType.CLOSE), False)[1],
+                )
+            else:
+                set_status(
+                    markup="<span foreground='#c62828'>"
+                           f"{escape(short_error(msg))}</span>",
+                    kind="err",
+                )
+                # Keep the raw nmcli text reachable without widening the bar.
+                status.set_tooltip_text(msg or "")
+            return False
+
+        return done
+
+    def do_connect(*_a):
+        if not iface_present():
+            set_status(text="Adapter unplugged — plug it back in first.")
+            return
+        it = selected_iter()
+        if it is None:
+            set_status(text="Select a network first.")
+            return
+        r = store[it]
+        ssid, sec, band = r[2], r[4], r[6]
+        debug(f"connect ssid={ssid!r} sec={sec!r}")
+        # fh_ networks get their key pre-filled, so the dialog is a check
+        # step (and a way to read the key), not a typing exercise.
+        start = build_connect(ssid, sec, parent=d, band=band,
+                              preset=fh_password(ssid))
+        if start is None:
+            set_status(text="Connect cancelled.")
+            return
+        start(connect_started(ssid))
+
+    def do_connect_fh(ssid, key):
+        """One-click connect for an fh_ row (wlanpass derivation)."""
+        if not iface_present():
+            set_status(text="Adapter unplugged — plug it back in first.")
+            return
+        debug(f"wlanpass connect ssid={ssid!r}")
+        connect_direct(ssid, key, on_done=connect_started(ssid, "wlanpass"))
+
+    def fh_cell_at(x, y):
+        """(iter, key) when x,y is on an fh_ row's wlanpass cell, else None."""
+        pos = view.get_path_at_pos(int(x), int(y))
+        if not pos:
+            return None
+        path, col, _cx, _cy = pos
+        if col is not act_col:
+            return None
+        it = store.get_iter(path)
+        key = store[it][15]
+        return (it, key) if key else None
+
+    _cursors = {}
+
+    def set_view_cursor(name):
+        win = view.get_window()
+        if win is None:
+            return
+        if name not in _cursors:
+            _cursors[name] = Gdk.Cursor.new_from_name(
+                view.get_display(), name
+            )
+        win.set_cursor(_cursors[name])
+
+    def do_disconnect(*_a):
+        if not iface_present():
+            return
+        set_busy(True)
+        set_status(text="Disconnecting…", kind="busy")
+
+        def done(ok, msg):
+            if not alive[0]:
+                return False
+            set_busy(False)
+            if ok:
+                set_status(text=f"Disconnected {IFACE}.", kind="ok")
+            else:
+                set_status(
+                    markup="<span foreground='#c62828'>"
+                           f"{escape(short_error(msg))}</span>",
+                    kind="err",
+                )
+            update_state()
+            scan(True)
+            return False
+
+        run_async(["nmcli", "dev", "disconnect", IFACE], on_done=done)
+
+    def do_forget(ssid):
+        name = saved_for_ssid(ssid)
+        if not name:
+            set_status(text=f"{ssid}: no saved profile.")
+            return
+        q = Gtk.MessageDialog(
+            transient_for=d, modal=True,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.OK_CANCEL,
+            text=f"Forget “{ssid}”?",
+        )
+        q.format_secondary_text(
+            f"The saved profile “{name}” will be deleted. "
+            "The network itself is not touched."
+        )
+        r = q.run()
+        q.destroy()
+        if r != Gtk.ResponseType.OK:
+            return
+
+        def done(ok, msg):
+            if not alive[0]:
+                return False
+            if ok:
+                set_status(text=f"Forgot {ssid}.", kind="ok")
+            else:
+                set_status(
+                    markup="<span foreground='#c62828'>"
+                           f"{escape(short_error(msg))}</span>",
+                    kind="err",
+                )
+            saved_wifi(force=True)
+            scan(False)
+            return False
+
+        run_async(["nmcli", "con", "delete", "id", name], on_done=done)
+
+    def menu_item(menu, label, cb, sensitive=True):
+        it = Gtk.MenuItem(label=label)
+        it.set_sensitive(sensitive)
+        it.connect("activate", cb)
+        menu.append(it)
+        return it
+
+    def show_context_menu(ev):
+        pos = view.get_path_at_pos(int(ev.x), int(ev.y))
+        if not pos:
+            return False
+        path, _col, _cx, _cy = pos
+        it = store.get_iter(path)
+        view.get_selection().select_iter(it)
+        r = store[it]
+        ssid, key, saved = r[2], r[15], r[10]
+        cur = active_ssid()
+        is_active = bool(cur and cur != "--" and cur == ssid)
+
+        m = Gtk.Menu()
+        menu_item(m, "Connect", lambda *_: do_connect())
+        if key:
+            menu_item(
+                m, "Connect with wlanpass",
+                lambda *_: do_connect_fh(ssid, key),
+            )
+        m.append(Gtk.SeparatorMenuItem())
+        menu_item(
+            m, "Copy SSID",
+            lambda *_: (copy_text(ssid),
+                        set_status(text=f"Copied “{ssid}”.")),
+        )
+        menu_item(
+            m, "Copy BSSID",
+            lambda *_: (copy_text(r[9]),
+                        set_status(text=f"Copied {r[9]}.")),
+            sensitive=bool(r[9]),
+        )
+        if key:
+            menu_item(
+                m, "Copy wlanpass key",
+                lambda *_: (copy_text(key),
+                            set_status(text=f"Copied key for {ssid}.")),
+            )
+        m.append(Gtk.SeparatorMenuItem())
+        menu_item(m, "Disconnect", lambda *_: do_disconnect(),
+                  sensitive=is_active)
+        menu_item(m, "Forget this network", lambda *_: do_forget(ssid),
+                  sensitive=bool(saved))
+        m.append(Gtk.SeparatorMenuItem())
+        menu_item(m, "Connection info…", lambda *_: open_conn_info(d))
+        m.show_all()
+        m.popup_at_pointer(ev)
+        return True
+
+    def on_view_button(_v, ev):
+        if ev.button == 3:
+            return show_context_menu(ev)
+        if ev.button != 1:
+            return False
+        hit = fh_cell_at(ev.x, ev.y)
+        if hit is None:
+            return False
+        it, key = hit
+        view.get_selection().select_iter(it)
+        do_connect_fh(store[it][2], key)
+        return True
+
+    def on_view_motion(_v, ev):
+        set_view_cursor("pointer" if fh_cell_at(ev.x, ev.y) else "default")
+        return False
+
+    def on_search_activate(_e):
+        if len(store) == 1:
+            view.get_selection().select_iter(store.get_iter_first())
+            do_connect()
+        else:
+            view.grab_focus()
+
+    def on_key(_w, event):
+        if event.keyval == Gdk.KEY_Escape:
+            d.response(Gtk.ResponseType.CLOSE)
+            return True
+        ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        if ctrl and event.keyval in (Gdk.KEY_f, Gdk.KEY_F):
+            search.grab_focus()
+            return True
+        if ctrl and event.keyval in (Gdk.KEY_r, Gdk.KEY_R):
+            scan(True)
+            return True
+        return False
+
+    def on_destroy(*_a):
+        alive[0] = False
+        if timer[0]:
+            GLib.source_remove(timer[0])
+            timer[0] = 0
+
+    def auto_refresh():
+        global IFACE
+        if not alive[0]:
+            return False
+        if not iface_present():
+            # Replugged under a different name (wlan0/wlx<MAC>)? Follow it.
+            new = find_current_iface()
+            if new and new != IFACE:
+                IFACE = new
+                update_identity()
+                update_state()
+                scan(True)
+            else:
+                update_state()
+                if not all_nets:
+                    set_status(text="Adapter unplugged — plug it back in.")
+            return True
+        scan(False, quiet=True)
+        return True
+
+    def apply_settings():
+        """Re-read CFG after the settings dialog saved it."""
+        act_col.set_visible(bool(CFG["wlanpass"]))
+        band_box.set_active_id(CFG["band"])
+        if timer[0]:
+            GLib.source_remove(timer[0])
+            timer[0] = 0
+        if CFG["refresh"]:
+            timer[0] = GLib.timeout_add_seconds(
+                int(CFG["refresh"]), auto_refresh
+            )
+        rebuild(reset_status=True)
+        scan(True)
+
+    def on_settings(_b=None):
+        open_settings(d, CFG, on_apply=apply_settings)
+
+    search.connect("search-changed", lambda *_: rebuild(reset_status=True))
+    search.connect("activate", on_search_activate)
+    saved_only.connect("toggled", lambda *_: rebuild(reset_status=True))
+    rescan_btn.connect("clicked", lambda *_: scan(True))
+    band_box.connect("changed", lambda *_: rebuild(reset_status=True))
+    gear_btn.connect("clicked", on_settings)
+    connect_btn.connect("clicked", do_connect)
+    disc_btn.connect("clicked", do_disconnect)
+    view.connect("row-activated", do_connect)
+    view.connect("button-press-event", on_view_button)
+    view.connect("motion-notify-event", on_view_motion)
+    view.get_selection().connect("changed", update_details)
+    d.connect("destroy", on_destroy)
+    d.connect("key-press-event", on_key)
+
+    d.show_all()
+    # No action-area buttons: the bar is part of the content, so hide the
+    # empty strip (GTK3 has no non-deprecated setter for this).
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        d.get_action_area().hide()
+    update_state()
+    scan(False, chain=True)
+    if CFG["refresh"]:
+        timer[0] = GLib.timeout_add_seconds(
+            int(CFG["refresh"]), auto_refresh
+        )
+    _resp = d.run()
+    debug(f"chooser response={_resp}")
+    alive[0] = False
+    if timer[0]:
+        GLib.source_remove(timer[0])
+        timer[0] = 0
+    d.destroy()
+
+
+# ---------------------------------------------------------------- menus -----
+def menu_disconnect(_w):
+    subprocess.Popen(["nmcli", "dev", "disconnect", IFACE])
+
+
+def menu_editor(_w):
+    for ed in ("/usr/bin/nm-connection-editor", "/bin/nm-connection-editor"):
+        if os.path.exists(ed):
+            subprocess.Popen([ed])
+            return
+    show_error("nm-connection-editor not installed.")
+
+
+def menu_status(_w):
+    for term in ("/usr/bin/x-terminal-emulator", "/usr/bin/xterm"):
+        if os.path.exists(term):
+            subprocess.Popen([term, "-e", "usbwlan", "status"])
+            return
+
+
+def rescan_now(_w):
+    subprocess.Popen(
+        ["nmcli", "dev", "wifi", "list", "--rescan", "yes", "ifname", IFACE],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def active_ap_details():
+    """Details of the AP this adapter is associated with (empty dict if none)."""
+    rc, out, _ = nmcli(
+        "-m", "multiline", "-f",
+        "IN-USE,BSSID,SIGNAL,SECURITY,CHAN,RATE,SSID",
+        "dev", "wifi", "list", "--rescan", "no", "ifname", IFACE,
+        timeout=10,
+    )
+    for b in parse_blocks(out):
+        if b.get("IN-USE", "").strip() == "*":
+            return b
+    return {}
+
+
+def menu_info(_w):
+    """Right-click 'Connection info': addresses, DNS, link, counters."""
+    open_conn_info(None)
+
+
+def menu_settings(_w):
+    open_settings(None, CFG)
+
+
+def menu_info_legacy(_w):
+    """Old plain-text info box (kept for reference)."""
+    b = active_ap_details()
+    st = iface_state()
+    if not b:
+        show_error(f"{LABEL} {IFACE}: not connected (state: {st}).")
+        return
+    lines = [
+        f"Adapter : {LABEL} {IFACE}",
+        f"Dongle  : {dongle_name()}",
+        f"State   : {st}",
+        f"SSID    : {b.get('SSID', '')}",
+        f"BSSID   : {b.get('BSSID', '')}",
+        f"Signal  : {b.get('SIGNAL', '')}%",
+        f"Security: {b.get('SECURITY', '')}",
+        f"Channel : {b.get('CHAN', '')}",
+        f"Rate    : {b.get('RATE', '')}",
+    ]
+    d = Gtk.MessageDialog(
+        None, 0, Gtk.MessageType.INFO, Gtk.ButtonsType.CLOSE,
+        f"{LABEL} {IFACE} - network info",
+    )
+    d.format_secondary_text("\n".join(lines))
+    d.run()
+    d.destroy()
+
+
+def build_available():
+    sub = Gtk.Menu()
+    # short timeout: this runs on the UI thread while the popup is built
+    nets = scan_networks(rescan=False, timeout=8)
+    if nets:
+        for n in nets[:12]:
+            it = Gtk.MenuItem()
+            hb = Gtk.Box(spacing=8)
+            pb = icon_pixbuf(sig_icon_name(n.signal))
+            if pb is not None:
+                hb.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+            lbl = Gtk.Label(
+                label=f"{n.ssid}   {n.signal}%   {n.security}   "
+                      f"{n.band} ch{n.channel}",
+                xalign=0,
+            )
+            hb.pack_start(lbl, True, True, 0)
+            it.add(hb)
+            it.connect(
+                "activate",
+                lambda _w, s=n.ssid, c=n.security, b=n.band:
+                    connect_flow(s, c, band=b),
+            )
+            sub.append(it)
+    else:
+        it = Gtk.MenuItem(label="(no scan results)")
+        it.set_sensitive(False)
+        sub.append(it)
+    sub.append(Gtk.SeparatorMenuItem())
+    it = Gtk.MenuItem(label="Rescan now")
+    it.connect("activate", rescan_now)
+    sub.append(it)
+    it = Gtk.MenuItem(label="Scan & choose…")
+    it.connect("activate", open_chooser)
+    sub.append(it)
+    return sub
+
+
+def build_saved():
+    sub = Gtk.Menu()
+    sv = saved_wifi()
+    if not sv:
+        it = Gtk.MenuItem(label="(none saved)")
+        it.set_sensitive(False)
+        sub.append(it)
+    seen = set()
+    for name, ssid in sv:
+        if ssid in seen:
+            continue
+        seen.add(ssid)
+        if len(seen) > 12:
+            break
+        it = Gtk.MenuItem(label=ssid)
+        it.connect(
+            "activate",
+            lambda _w, n=name, s=ssid: connect_saved(n, s),
+        )
+        sub.append(it)
+    return sub
+
+
+def on_popup(_ico, button, time_):
+    st = iface_state()
+    ssid = active_ssid()
+    m = Gtk.Menu()
+    hdr = Gtk.MenuItem(
+        label=f"{LABEL} {IFACE} — {dongle_name()}: {st}"
+        + (f" — {ssid}" if ssid and ssid != "--" else "")
+    )
+    hdr.set_sensitive(False)
+    m.append(hdr)
+    m.append(Gtk.SeparatorMenuItem())
+
+    avail = Gtk.MenuItem(label="Available networks")
+    avail.set_submenu(build_available())
+    m.append(avail)
+
+    saved = Gtk.MenuItem(label="Saved networks")
+    saved.set_submenu(build_saved())
+    m.append(saved)
+
+    scan_item = Gtk.MenuItem(label="Scan & choose…")
+    scan_item.connect("activate", open_chooser)
+    m.append(scan_item)
+
+    m.append(Gtk.SeparatorMenuItem())
+    for text, cb in (
+        ("Connection info…", menu_info),
+        ("Settings…", menu_settings),
+        ("Disconnect", menu_disconnect),
+        ("Connection editor…", menu_editor),
+        ("usbwlan status…", menu_status),
+    ):
+        it = Gtk.MenuItem(label=text)
+        it.connect("activate", cb)
+        m.append(it)
+    m.show_all()
+    m.popup(None, None, None, None, button, time_)
+
+
+# ---------------------------------------------------------------- selftest --
+if "--selftest" in sys.argv:
+    print("iface:", IFACE, "label:", LABEL, "state:", iface_state())
+    print("scan:")
+    for n in scan_networks(rescan=False):
+        print(f"   {n.ssid!r} {n.signal}% {n.security} {n.band} "
+              f"ch{n.channel} {n.bssid} saved={n.saved} active={n.active}")
+    print("saved:")
+    for n in saved_wifi(force=True):
+        print("  ", n)
+    print("info:")
+    for _title, _rows in conn_info(IFACE):
+        print(f"  [{_title}]")
+        for _k, _v in _rows:
+            print(f"    {_k}: {_v}")
+    sys.exit(0)
+
+if "--selftest-ui" in sys.argv:
+    # Open the chooser briefly, then quit: catches GTK/theme/layout errors.
+    _secs = int(os.environ.get("USBWLAN_UI_SECS", "4") or 4)
+
+    def _quit():
+        # open_chooser runs its own d.run() loop: destroying the window ends
+        # that loop, then the outer Gtk.main() can stop. Gtk.main_quit() alone
+        # would only stop the inner loop and leave the process alive.
+        for w in Gtk.Window.list_toplevels():
+            w.destroy()
+        Gtk.main_quit()
+        return False
+
+    GLib.timeout_add_seconds(_secs, _quit)
+    GLib.idle_add(open_chooser)
+    Gtk.main()
+    sys.exit(0)
+
+icon = Gtk.StatusIcon()
+icon.set_title(f"usbwlan {LABEL} ({IFACE})")
+icon.set_has_tooltip(True)
+_missing = [0]
+
+
+def refresh():
+    global IFACE
+    if not os.path.exists(f"/sys/class/net/{IFACE}"):
+        new = find_current_iface()
+        if new:
+            IFACE = new
+            icon.set_title(f"usbwlan {LABEL} ({IFACE})")
+            _missing[0] = 0
+        else:
+            icon.set_from_icon_name(ICON_MISS)
+            icon.set_tooltip_text(f"{LABEL} {dongle_name()}: unplugged")
+            # self-clean a stale icon after ~30 s (iface really gone)
+            _missing[0] += 1
+            if _missing[0] >= 6:
+                Gtk.main_quit()
+            return True
+    _missing[0] = 0
+    st = iface_state()
+    ssid = active_ssid()
+    sig = signal_pct() if st == "connected" else ""
+    icon.set_from_icon_name(pick_icon(st, sig))
+    tip = f"{LABEL} ({IFACE}): {st}"
+    dongle = dongle_name()
+    if dongle and dongle != IFACE:
+        tip += f"\n{dongle}"
+    if ssid and ssid != "--":
+        tip += f"\n{ssid}"
+    if sig:
+        tip += f" {sig}%"
+    tip += "\nLeft-click: choose network"
+    icon.set_tooltip_text(tip)
+    return True
+
+
+icon.connect("popup-menu", on_popup)
+icon.connect("activate", open_chooser)
+refresh()
+GLib.timeout_add_seconds(5, refresh)
+def _on_term(*_a):
+    # Destroy toplevels first: a nested d.run() (chooser/dialog) keeps the
+    # outer Gtk.main() loop from ever seeing a bare Gtk.main_quit(), which
+    # is how a "killed" tray could survive and leave a duplicate panel icon.
+    for _w in Gtk.Window.list_toplevels():
+        _w.destroy()
+    Gtk.main_quit()
+
+
+signal.signal(signal.SIGTERM, _on_term)
+Gtk.main()

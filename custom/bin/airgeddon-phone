@@ -1,0 +1,407 @@
+#!/bin/bash
+# airgeddon-phone - airgeddon launcher for the rooted OnePlus 11R (USB adapters).
+#
+# Adapters (loaded on demand; either one alone, or both together):
+#   wifi1 usbwlan1  MT7601U   2.4 GHz only : monitor RX, AP, managed. NO injection.
+#   wifi2 usbwlan0  DWA-185   2.4 + 5 GHz  : FULL airgeddon access on both bands.
+#                                            AP / monitor / injection / managed -
+#                                            every airgeddon menu feature works on
+#                                            2.4 GHz AND 5 GHz (ch36-48/149-165).
+#
+# Usage: airgeddon-phone [capture|twin2|twin5|monitor [ch]|tools|setup]
+#   capture (default) : bring adapters up in MANAGED state and launch airgeddon.
+#                       DWA-185 has full feature/band access inside airgeddon.
+#   twin2             : hint for 2.4 GHz two-radio Evil Twin
+#                       (MT7601U primary AP + DWA-185 secondary deauth).
+#   twin5             : hint for 5 GHz Evil Twin on the DWA-185 (same-radio VIF;
+#                       one 5 GHz radio is a hardware limit, not a script limit).
+#   monitor [ch]      : put the DWA-185 in monitor mode for OTHER pentest tools
+#                       (default ch36) and print ready-to-paste commands. Exits.
+#   tools             : read-only readiness report (adapters + pentest tools).
+#   setup             : do the setup and exit without launching airgeddon.
+#
+# DWA-185 (RTL88x2BU, Realtek 0bda:b812) - unrestricted: handshake capture,
+# Evil Twin (AP + deauth), PMKID, WPS, DoS, WPA2/3 and every other airgeddon
+# attack, on 2.4 GHz or 5 GHz. The same monitor iface also drives aircrack-ng,
+# hcxdumptool, mdk4, bettercap, wifite, wash, reaver and bully.
+#
+# MT7601U (Ralink 148f:7601) - limited: 2.4 GHz only, NO injection (driver
+# limit). AP / monitor-RX / managed work. Use the DWA-185 for injection or 5 GHz.
+#
+# Safety (chroot shares net+PID ns with Android):
+#   - AIRGEDDON_FORCE_NETWORK_MANAGER_KILLING=false; airmon-ng guard-shim blocks
+#     `check kill` at PATH level (NM/host daemons/own hostapd stay alive).
+#   - Never run `airmon-ng check kill` or `airmon-ng start wlan0` manually.
+set -uo pipefail
+
+[ "$(id -u)" = "0" ] || { echo "[!] Run as root: sudo airgeddon-phone" >&2; exit 1; }
+export AIRGEDDON_FORCE_NETWORK_MANAGER_KILLING=false
+
+# Phone readability: airgeddon spawns small xterm sub-windows with tiny bitmap font.
+: "${AIRGEDDON_XTERM_FONT_SIZE:=11}"
+: "${AIRGEDDON_XTERM_FONT:=DejaVu Sans Mono}"
+case "${AIRGEDDON_XTERM_FONT_SIZE}" in ''|*[!0-9]*) AIRGEDDON_XTERM_FONT_SIZE=11;; esac
+mkdir -p /tmp/airgeddon-phone-bin
+printf 'XTerm*faceName: %s\nXTerm*faceSize: %s\nXTerm*renderFont: true\n' "${AIRGEDDON_XTERM_FONT}" "${AIRGEDDON_XTERM_FONT_SIZE}" | xrdb -merge >/dev/null 2>&1 || true
+cat > /tmp/airgeddon-phone-bin/xterm <<EOF
+#!/bin/bash
+# airgeddon-phone xterm shim: inject readable -fa/-fs unless caller already set one.
+REAL_XTERM=/usr/bin/xterm
+for a in "\$@"; do
+  case "\$a" in -fa|-fs|-fn) exec "\$REAL_XTERM" "\$@";; esac
+done
+exec "\$REAL_XTERM" -fa "${AIRGEDDON_XTERM_FONT}" -fs "${AIRGEDDON_XTERM_FONT_SIZE}" "\$@"
+EOF
+chmod +x /tmp/airgeddon-phone-bin/xterm
+case ":${PATH}:" in *:/tmp/airgeddon-phone-bin:*) ;; *) export PATH="/tmp/airgeddon-phone-bin:${PATH}";; esac
+
+MODE="${1:-capture}"
+DRY=0; MONMODE=0; TOOLSMODE=0
+case "$MODE" in
+  setup|--setup|--dry-run) DRY=1 ;;
+  monitor|mon)             MONMODE=1 ;;
+  tools|tool-check|check)  TOOLSMODE=1 ;;
+esac
+
+# Channel hints per mode (the exact channel is still chosen in airgeddon menus).
+case "$MODE" in
+  capture|setup|--setup|--dry-run|tools|tool-check|check) CH1=1; CH2=36 ;;
+  twin2)                          CH1=1; CH2=1  ;;
+  twin5)                          CH1=1; CH2=36 ;;
+  monitor|mon)                    CH1=1; CH2="${2:-36}" ;;
+  *) echo "[!] Unknown mode '$MODE'. Use: capture|twin2|twin5|monitor [ch]|tools|setup" >&2; exit 1 ;;
+esac
+case "$CH2" in *[!0-9]*) echo "[!] monitor channel must be a number (got '$CH2')." >&2; exit 1;; esac
+
+# Driver-based interface detection (names can change on re-enumeration).
+iface1() {
+  local i d
+  for i in /sys/class/net/*; do
+    [ -e "$i/device/driver" ] || continue
+    d="$(basename "$(readlink "$i/device/driver" 2>/dev/null)")"
+    [ "$d" = "mt7601u" ] && { basename "$i"; return 0; }
+  done
+  return 1
+}
+iface2() {
+  local i d
+  for i in /sys/class/net/*; do
+    [ -e "$i/device/driver" ] || continue
+    d="$(basename "$(readlink "$i/device/driver" 2>/dev/null)")"
+    case "$d" in 88x2bu|rtl88x2bu|rtl8812bu) { basename "$i"; return 0; } ;; esac
+  done
+  return 1
+}
+
+# Interface menu number airgeddon will show for this iface (it enumerates
+# 'ip link', skips lo). Saves the user counting 27 Android virtual ifaces.
+ag_menu_index() {
+  local _want="${1:-}" _i=0 _n
+  [ -n "$_want" ] || return 1
+  while IFS= read -r _n; do
+    _i=$((_i + 1))
+    [ "$_n" = "$_want" ] && { printf '%s\n' "$_i"; return 0; }
+  done < <(ip link 2>/dev/null | grep -E "^[0-9]+" | cut -d ':' -f 2 | awk '{print $1}' | grep -vE "^lo$")
+  return 1
+}
+
+# Band / monitor capability report for one interface.
+cap_report() {
+  local _if="${1:-}" _phy _pinfo _bands _five _mon _drv
+  [ -n "$_if" ] || return 0
+  _drv=$(basename "$(readlink "/sys/class/net/$_if/device/driver" 2>/dev/null)" 2>/dev/null || true)
+  _phy=$(cat "/sys/class/net/$_if/phy80211/name" 2>/dev/null || true)
+  if [ -z "$_phy" ]; then
+    echo "  $_if [${_drv:-?}]: no phy80211 (driver not bound?)"
+    return 0
+  fi
+  # Capture once: 'iw | grep -q' under 'set -o pipefail' can return 141
+  # (SIGPIPE) on a match, which would falsely report "no 5 GHz"/"no monitor".
+  _pinfo=$(iw phy "$_phy" info 2>/dev/null || true)
+  _bands=$(printf '%s\n' "$_pinfo" | grep -cE '^[[:space:]]*Band ' || true)
+  # NB: iw prints '5180.0 MHz' on this build, so the decimal is optional here.
+  _five=$(printf '%s\n' "$_pinfo" | grep -cE '5[0-9]{3}(\.[0-9]+)? MHz' || true)
+  _mon=$(printf '%s\n' "$_pinfo" | grep -cE '\* monitor' || true)
+  [ "${_five:-0}" -gt 0 ] 2>/dev/null && _five=yes || _five=no
+  [ "${_mon:-0}" -gt 0 ] 2>/dev/null && _mon=yes || _mon=no
+  echo "  $_if [${_drv:-?}]: ${_bands:-0} band(s), 5GHz=$_five, monitor=$_mon"
+  if [ "$_five" != "yes" ]; then
+    case "$_drv" in
+      88x2bu|rtl88x2bu|rtl8812bu)
+        echo "  [!] No 5 GHz channels on $_if: the 88x2bu module was probably loaded"
+        echo "      without rtw_country_code=US. Fix: 'usbwlan unload-wifi2' then"
+        echo "      'usbwlan load-wifi2 --force', then re-run airgeddon-phone."
+        ;;
+      *)
+        echo "  [*] $_if is 2.4 GHz only (${_drv:-driver limit}) - expected."
+        ;;
+    esac
+  fi
+}
+
+# Detect which adapters are physically present before touching any stack.
+# reboot-guard: never swap the builtin stack blind when its dongle isn't on the bus.
+_HAS1=0; _HAS2=0
+case "$(lsusb 2>/dev/null || true)" in *148f:7601*) _HAS1=1;; esac
+case "$(lsusb 2>/dev/null || true)" in *0bda:b812*) _HAS2=1;; esac
+
+# --- tools mode: read-only readiness report, no module/NM changes -----------
+if [ "$TOOLSMODE" = "1" ]; then
+  echo "============================================================"
+  echo " airgeddon-phone tools - readiness report"
+  echo "============================================================"
+  echo "USB adapters:"
+  if [ "$_HAS1" = "1" ]; then echo "  wifi1 MT7601U  148f:7601  plugged"; else echo "  wifi1 MT7601U  148f:7601  NOT plugged"; fi
+  if [ "$_HAS2" = "1" ]; then echo "  wifi2 DWA-185  0bda:b812  plugged"; else echo "  wifi2 DWA-185  0bda:b812  NOT plugged"; fi
+  echo "Driver state:"
+  grep -E '^(88x2bu|mt7601u|mac80211|cfg80211|qca6490) ' /proc/modules 2>/dev/null | awk '{printf "  %-10s %s\n", $1, $3}' || echo "  no wifi modules loaded"
+  if [ -r /sys/module/88x2bu/parameters/rtw_country_code ]; then
+    echo "  88x2bu rtw_country_code=$(cat /sys/module/88x2bu/parameters/rtw_country_code 2>/dev/null)"
+  fi
+  echo "Capabilities:"
+  _ti1=$(iface1 || true); _ti2=$(iface2 || true)
+  if [ -z "$_ti1$_ti2" ]; then
+    echo "  (no USB wifi interface yet - run 'airgeddon-phone setup' or 'usbwlan on --force')"
+  fi
+  cap_report "$_ti1"
+  cap_report "$_ti2"
+  echo "Airgeddon tools (core):"
+  for _t in airgeddon airmon-ng airodump-ng aireplay-ng aircrack-ng wpaclean packetforge-ng \
+            hcxdumptool hcxpcapngtool mdk4 bettercap wifite wash reaver bully pixiewps \
+            hostapd dnsmasq iw nmcli xterm; do
+    if _p=$(command -v "$_t" 2>/dev/null); then
+      printf '  %-14s ok   %s\n' "$_t" "$_p"
+    else
+      printf '  %-14s MISSING\n' "$_t"
+    fi
+  done
+  # airgeddon hides menu entries whose optional tool is missing, so surface them.
+  # Airgeddon resolves 'beef' via possible_alias_names -> beef-xss/beef-server,
+  # and runs it as 'cd /usr/share/beef-xss && ./beef', so the binary does not
+  # have to be in PATH. Mirror that, otherwise beef is a false negative.
+  _have() {
+    command -v "$1" >/dev/null 2>&1 && return 0
+    case "$1" in
+      beef) command -v beef-xss >/dev/null 2>&1 || command -v beef-server >/dev/null 2>&1 \
+              || [ -x /usr/share/beef-xss/beef ] ;;
+      tshark) command -v wireshark-cli >/dev/null 2>&1 ;;
+      *) return 1 ;;
+    esac
+  }
+  _opt_miss=""; _opt_n=0
+  for _t in crunch hashcat dhcpd nft ettercap etterlog lighttpd beef hostapd-wpe asleap \
+            john openssl tshark tcpdump besside-ng hostapd-mana hcxhash2cap hcxhashtool \
+            curl php; do
+    _opt_n=$((_opt_n + 1))
+    _have "$_t" || _opt_miss="$_opt_miss $_t"
+  done
+  if [ -z "$_opt_miss" ]; then
+    echo "  optional extras: all $_opt_n present (every airgeddon menu entry available)"
+  else
+    echo "  optional extras missing:$_opt_miss"
+    echo "  (airgeddon hides only the menu entries that need them)"
+  fi
+  echo "============================================================"
+  exit 0
+fi
+
+# Load stacks only for adapters that are actually plugged in.
+# --force is intentional: airgeddon-phone means USB adapters,
+# and the builtin qca stack must be swapped out (destructive until reboot).
+if [ "$_HAS1" = "1" ] && ! grep -q "^mt7601u " /proc/modules 2>/dev/null; then
+  echo "[*] Loading wifi1 (MT7601U) stack..."
+  usbwlan load-wifi1 --force || { echo "[!] wifi1 stack failed." >&2; exit 1; }
+fi
+if [ "$_HAS2" = "1" ] && ! grep -q "^88x2bu " /proc/modules 2>/dev/null; then
+  echo "[*] Loading wifi2 (DWA-185) stack..."
+  usbwlan load-wifi2 --force || { echo "[!] wifi2 stack failed." >&2; exit 1; }
+fi
+sleep 1
+
+# rfkill can soft-block the USB phys after a framework restart.
+if command -v rfkill >/dev/null 2>&1; then
+  rfkill unblock wifi 2>/dev/null || rfkill unblock all 2>/dev/null || true
+fi
+
+IF1=$(iface1 || true)
+IF2=$(iface2 || true)
+if [ -z "$IF1" ] && [ -z "$IF2" ]; then
+  echo "[!] No supported USB adapter interface (DWA-185 0bda:b812 / MT7601U 148f:7601)." >&2
+  echo "    Plug the OTG adapter and re-run. Read-only check: airgeddon-phone tools" >&2
+  exit 1
+fi
+[ -n "$IF1" ] || echo "[*] wifi1 (MT7601U) not present - DWA-185 only mode."
+[ -n "$IF2" ] || echo "[!] wifi2 (DWA-185) not present - LIMITED mode: MT7601U only (2.4 GHz, NO injection)." >&2
+
+# Shared PID ns: airgeddon calls 'airmon-ng check kill', which would kill NM,
+# host daemons and our own hostapd. Block it at PATH level.
+# airmon-ng shim (v2): blocks 'check kill' AND makes start/stop output
+# deterministic. Stock airmon-ng prints "(monitor mode enabled)" for vendor
+# drivers without interface combinations (our RTL88x2BU); airgeddon keeps the
+# last word and then thinks the interface is called "enabled".
+if [ ! -x /usr/local/bin/airmon-ng ] || ! grep -q "airmon-ng-shim-v2" /usr/local/bin/airmon-ng 2>/dev/null; then
+  cat > /usr/local/bin/airmon-ng <<'SHIM'
+#!/bin/bash
+# airmon-ng-shim-v2
+if [ "${1:-}" = "check" ] && [ "${2:-}" = "kill" ]; then
+  echo "[airmon-ng-guard] 'check kill' blocked in chroot (shared PID ns)." >&2
+  exit 0
+fi
+iface="${2:-}"
+if [ "${1:-}" = "start" ] && [ -n "$iface" ] && [ -e "/sys/class/net/$iface" ]; then
+  if iw dev "$iface" info 2>/dev/null | grep -q "type monitor"; then
+    echo "monitor mode enabled on $iface"; exit 0
+  fi
+  ip link set "$iface" down 2>/dev/null
+  iw dev "$iface" set monitor control >/dev/null 2>&1 \
+    || iw dev "$iface" set type monitor >/dev/null 2>&1
+  ip link set "$iface" up 2>/dev/null
+  sleep 1
+  if iw dev "$iface" info 2>/dev/null | grep -q "type monitor"; then
+    echo "monitor mode enabled on $iface"; exit 0
+  fi
+  echo "monitor mode could not be enabled on $iface" >&2
+  exit 1
+fi
+if [ "${1:-}" = "stop" ] && [ -n "$iface" ] && [ -e "/sys/class/net/$iface" ]; then
+  phy="$(basename "$(readlink -f "/sys/class/net/$iface/phy80211" 2>/dev/null)" 2>/dev/null)"
+  ip link set "$iface" down 2>/dev/null
+  iw dev "$iface" set type managed >/dev/null 2>&1
+  ip link set "$iface" up 2>/dev/null
+  sleep 1
+  printf '\t\t(mac80211 station mode vif enabled on [%s]%s)\n' "${phy:-phy0}" "$iface"
+  exit 0
+fi
+exec /usr/sbin/airmon-ng "$@"
+SHIM
+  chmod +x /usr/local/bin/airmon-ng 2>/dev/null || true
+fi
+
+# CRITICAL: do NOT pre-set monitor mode for airgeddon. airgeddon v12.01 refuses
+# interfaces already in monitor mode (check_to_set_monitor -> "already in
+# monitor mode"). Bring adapters up in clean MANAGED state, then unmanage them
+# from NM so airgeddon can own each chosen interface and put it into monitor
+# mode itself (88x2bu bitrates test fails -> falls to set_mode_without_airmon:
+# iw dev set monitor control, which works).
+if [ "$MONMODE" = "0" ]; then
+  usbwlan managed --wifi1 >/dev/null 2>&1 || true
+  usbwlan managed --wifi2 >/dev/null 2>&1 || true
+  # NM re-manages the device when it processes a udev 'add' event (usbwlan
+  # managed triggers one). A single 'managed no' could be undone seconds later
+  # and airgeddon then aborted with "interface is not in monitor mode".
+  unmanage_stable() {
+    local _if="$1" _i
+    [ -n "$_if" ] || return 0
+    for _i in 1 2 3 4 5 6 7 8; do
+      nmcli dev set "$_if" managed no 2>/dev/null || true
+      sleep 1
+      [ "$(nmcli -g GENERAL.NM-MANAGED dev show "$_if" 2>/dev/null)" = "no" ] && {
+        ip link set "$_if" up 2>/dev/null || true
+        return 0
+      }
+    done
+    echo "[!] Could not unmanage $_if from NetworkManager." >&2
+    return 1
+  }
+  for IF in "$IF1" "$IF2"; do
+    unmanage_stable "$IF" || true
+  done
+  sleep 2
+  # Re-detect in case managed restored canonical names.
+  IF1=$(iface1 || true); IF2=$(iface2 || true)
+  [ -n "$IF1" ] || echo "[*] wifi1 interface not found - DWA-185 only mode."
+  [ -n "$IF2" ] || echo "[!] DWA-185 interface vanished. Replug + 'usbwlan on --wifi2' first." >&2
+  if [ -z "$IF1" ] && [ -z "$IF2" ]; then
+    echo "[!] No USB wifi interface after setup. Replug OTG and retry." >&2
+    exit 1
+  fi
+fi
+
+echo "============================================================"
+echo " airgeddon-phone - USB adapter setup ($MODE)"
+echo " note: builtin qca WiFi is swapped out until reboot (USB-only)"
+echo "------------------------------------------------------------"
+if [ -n "$IF1" ]; then
+  echo " wifi1 ${IF1}  MT7601U  2.4 GHz only : monitor ch$CH1"
+  echo "         AP: yes | injection: NO (driver limit) | managed: yes"
+else
+  echo " wifi1 (not present)"
+fi
+if [ -n "$IF2" ]; then
+  echo " wifi2 ${IF2}  DWA-185  2.4+5 GHz   : monitor ch$CH2"
+  echo "         AP: 2.4/5 yes | injection: 2.4+5 yes | managed: yes"
+  echo "         >>> DWA-185: FULL, unrestricted access to ALL airgeddon features"
+  echo "         >>> on BOTH 2.4 GHz and 5 GHz bands. No band or feature restrictions."
+else
+  echo " wifi2 (not present)"
+fi
+echo "------------------------------------------------------------"
+echo " Detected capabilities:"
+cap_report "$IF1"
+cap_report "$IF2"
+echo "------------------------------------------------------------"
+if [ "$MONMODE" = "1" ]; then
+  echo " monitor mode requested: no airgeddon launch."
+else
+  echo " Adapters are left in MANAGED state; airgeddon puts the chosen interface(s)"
+  echo " into monitor mode itself (airmon-ng start / iw set monitor control). Do NOT"
+  echo " run 'usbwlan monitor' before this - airgeddon refuses already-monitor ifaces."
+  echo " In airgeddon pick the interface you want:"
+  _n1=$(ag_menu_index "$IF1" 2>/dev/null || true)
+  _n2=$(ag_menu_index "$IF2" 2>/dev/null || true)
+  echo "  menu numbers: ${IF1:-wifi1}=${_n1:-?}  ${IF2:-wifi2}=${_n2:-?} (lo excluded, same order as 'ip link')"
+  echo "  - ALL airgeddon features (capture, Evil Twin, PMKID, WPS, DoS, handshake,"
+  echo "    etc.) on 2.4 GHz or 5 GHz : ${IF2:-DWA-185} - full band/feature access."
+  echo "  - 2.4 AP / twin AP          : ${IF1:-MT7601U} (MT7601U) or ${IF2:-DWA-185} (DWA-185)."
+  echo "  - 2.4 twin with 2 radios    : primary ${IF1:-MT7601U} (AP) +"
+  echo "                                secondary ${IF2:-DWA-185} (DWA-185, deauth)."
+  echo "  - 5 GHz twin                : ${IF2:-DWA-185} primary, same-radio VIF"
+  echo "                                (single 5 GHz radio - hardware limit)."
+  echo "  - other pentest tools       : 'airgeddon-phone monitor [ch]' for a ready"
+  echo "                                monitor iface + command list."
+fi
+echo "============================================================"
+
+if [ "$DRY" = "1" ]; then
+  echo "[+] setup complete (dry-run); airgeddon not launched."
+  exit 0
+fi
+
+if [ "$MONMODE" = "1" ]; then
+  if [ -n "$IF2" ]; then
+    _mch="$CH2"
+    usbwlan monitor --wifi2 "$_mch" || exit 1
+    IF2=$(iface2 || true)
+    _MONIF="${IF2:-usbwlan0}"
+  else
+    # MT7601U is 2.4 GHz only: a 5 GHz hint channel would never apply.
+    _mch="$CH1"
+    usbwlan monitor --wifi1 "$_mch" || exit 1
+    IF1=$(iface1 || true)
+    _MONIF="${IF1:-usbwlan1}"
+  fi
+  cat <<EOF
+------------------------------------------------------------
+ monitor iface: ${_MONIF} (ch${_mch})
+ ready-to-use commands (copy/paste):
+   aircrack-ng  : airodump-ng ${_MONIF}
+                  aireplay-ng --test ${_MONIF}
+   hcxdumptool  : hcxdumptool -i ${_MONIF} -w dump.pcapng
+   mdk4         : mdk4 ${_MONIF} b -c ${_mch}
+   bettercap    : bettercap -iface ${_MONIF}
+   wifite       : wifite -i ${_MONIF}
+   wash (WPS)   : wash -i ${_MONIF}
+   reaver/bully : reaver -i ${_MONIF} -b <BSSID> -vv
+                  bully -b <BSSID> -i ${_MONIF}
+ when done, restore normal use: usbwlan managed --wifi2
+------------------------------------------------------------
+EOF
+  exit 0
+fi
+
+command -v airgeddon >/dev/null 2>&1 || {
+  echo "[!] airgeddon not found in PATH (expected /bin/airgeddon)." >&2
+  echo "    Install it or run the tools check: airgeddon-phone tools" >&2
+  exit 1
+}
+exec airgeddon
