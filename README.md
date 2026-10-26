@@ -16,6 +16,11 @@ The radio drivers, firmware, udev rules and the `usbwlan`/`usbbt`/`cellwan`
 commands live in the companion repo
 [`android-usb-radio-toolkit`](https://github.com/iflyabd/android-usb-radio-toolkit).
 
+## Documentation
+
+* **[USAGE.md](USAGE.md)** — complete step-by-step guide, including the
+  three password-capture paths (PMKID, handshake, captive portal).
+
 ## The one hardware rule
 
 The `rtl88x2bu` driver **drops unicast management TX**. Broadcast is fine.
